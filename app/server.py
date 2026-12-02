@@ -75,7 +75,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise BrokenPipeError("Preview client disconnected")
                 pending.append(text)
 
-        generation = worker.submit(converter.generate, image, collect)
+        def rewind(length):
+            # Keep the rewind in order with the text around it: the client
+            # cuts its preview text back to `length` characters.
+            with lock:
+                if closed:
+                    raise BrokenPipeError("Preview client disconnected")
+                pending.append({"rewind": length})
+
+        generation = worker.submit(converter.generate, image, collect, rewind)
         try:
             while True:
                 done, _ = wait((generation,), timeout=PREVIEW_INTERVAL)
@@ -83,8 +91,17 @@ class Handler(BaseHTTPRequestHandler):
                     batch, pending = pending, []
                 # Only the HTTP thread touches the socket. The worker can keep
                 # generating while this batch is sent, even to a slow client.
-                if batch:
-                    self.record(text="".join(batch))
+                text = []
+                for item in batch:
+                    if isinstance(item, str):
+                        text.append(item)
+                        continue
+                    if text:
+                        self.record(text="".join(text))
+                        text = []
+                    self.record(**item)
+                if text:
+                    self.record(text="".join(text))
                 if done:
                     return generation.result()
         finally:

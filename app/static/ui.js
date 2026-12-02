@@ -176,6 +176,13 @@ async function readDrawing(response) {
         }
         if (typeof event.error === "string") throw new Error(event.error);
         if (typeof event.svg === "string") return new Blob([event.svg], { type: "image/svg+xml" });
+        if (Number.isInteger(event.rewind) && event.rewind >= 0) {
+          // The app took back part of the drawing, for example a stretch
+          // where the model repeated itself. New text continues from here.
+          text = text.slice(0, event.rewind);
+          lastFrame = "";
+          continue;
+        }
         if (typeof event.text === "string" && event.text.length) {
           text += event.text;
           schedulePreview();
