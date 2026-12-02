@@ -96,17 +96,127 @@ def read_image(data):
         raise ValueError("Choose a readable PNG, JPEG, or WebP image up to 24 megapixels.") from exc
 
 
+# Control markers the model sometimes leaks into its text (from
+# tengyunzhihuo's svg_utils in baidu/Unlimited-SVG PR #14). Only these
+# are removed; any other <|...|> is left for the parser to reject.
+_LEAKED_TOKEN = re.compile(r"<\|(?:det|ref|/ref|end▁of▁sentence)\|>")
+# XML repair, ported from svg_utils.py in NidAll/ComfyUI-Unlimited-SVG (MIT).
+_TAG_TOKEN = re.compile(r"<(/?)([a-zA-Z][\w:-]*)([^>]*?)(/?)>")
+_ATTRIBUTE = re.compile(r"""([^\s=/<>"']+)\s*=\s*("[^"]*"|'[^']*')""")
+_ID_ATTRIBUTE = re.compile(r"""(?<![\w:-])id\s*=\s*["']([^"']+)["']""")
+_REFERENCE = re.compile(r"""(?:url\(\s*["']?#|\bhref\s*=\s*["']#)([^)"'\s]+)""")
+_BARE_AMP = re.compile(r"&(?!(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][\w.-]*);)")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_MAX_TAG_DROPS = 64
+
+
+def _dedup_attributes(text):
+    """Keep the first of any attribute written twice on one tag, a hard XML error."""
+    def fix(match):
+        if match.group(1):
+            return match.group(0)
+        attributes, seen, drop = match.group(3), set(), []
+        for attribute in _ATTRIBUTE.finditer(attributes):
+            if attribute.group(1) in seen:
+                drop.append(attribute.span())
+            else:
+                seen.add(attribute.group(1))
+        for start, end in reversed(drop):
+            attributes = attributes[:start].rstrip() + attributes[end:]
+        return f"<{match.group(2)}{attributes}{match.group(4)}>" if drop else match.group(0)
+
+    return _TAG_TOKEN.sub(fix, text)
+
+
+def _balance_tags(text):
+    """Drop stray closing tags and close every element still open, in order."""
+    stack, parts, cursor = [], [], 0
+    for match in _TAG_TOKEN.finditer(text):
+        parts.append(text[cursor:match.start()])
+        cursor = match.end()
+        closing_tag, tag, self_closing = match.group(1), match.group(2), match.group(4)
+        if closing_tag:
+            if tag in stack:
+                while stack and stack[-1] != tag:
+                    parts.append(f"</{stack.pop()}>")
+                stack.pop()
+                parts.append(match.group(0))
+        else:
+            parts.append(match.group(0))
+            if not self_closing:
+                stack.append(tag)
+    parts.append(text[cursor:])
+    parts.extend(f"</{tag}>" for tag in reversed(stack))
+    return "".join(parts)
+
+
+def _error_offset(text, error):
+    line, column = getattr(error, "position", (0, 0))
+    if line <= 0:
+        return -1
+    position = 0
+    for _ in range(line - 1):
+        position = text.find("\n", position) + 1
+        if position == 0:
+            return -1
+    return position + column
+
+
+def _repair_xml(svg):
+    """Fix local XML errors (duplicate attributes, bare `&`, control
+    characters), then remove each tag the parser still rejects on its own,
+    keeping everything after it; None if the drawing cannot be parsed."""
+    repaired = _balance_tags(_dedup_attributes(_BARE_AMP.sub("&amp;", _CONTROL_CHARS.sub("", svg))))
+    for _ in range(_MAX_TAG_DROPS):
+        try:
+            ElementTree.fromstring(repaired)
+            return repaired
+        except ElementTree.ParseError as error:
+            offset = _error_offset(repaired, error)
+            start = repaired.rfind("<", 0, offset + 1) if offset >= 0 else -1
+            end = repaired.find(">", start) if start > 0 else -1
+            if end == -1:
+                return None
+            repaired = _balance_tags(repaired[:start] + repaired[end + 1:])
+    return None
+
+
+def _fix_references(svg):
+    """Point `url(#x)` and `href="#x"` at an existing id when exactly one id
+    shares the prefix, such as #skinGrad for #skinGradient: a renderer paints
+    a shape whose paint is missing with nothing at all. Ambiguous references
+    are left alone so a shape never gets an unrelated paint."""
+    ids = set(_ID_ATTRIBUTE.findall(svg))
+    if not ids:
+        return svg
+
+    def fix(match):
+        reference = match.group(1)
+        if reference in ids or len(reference) < 3:
+            return match.group(0)
+        found = [i for i in ids if i.startswith(reference) or reference.startswith(i)]
+        if len(found) != 1:
+            return match.group(0)
+        return match.group(0)[:match.start(1) - match.start()] + found[0]
+
+    return _REFERENCE.sub(fix, svg)
+
+
 def extract_svg(text):
-    match = re.search(r"<svg\b.*</svg\s*>", text, re.DOTALL)
+    match = re.search(r"<svg\b.*</svg\s*>", _LEAKED_TOKEN.sub("", text), re.DOTALL)
     if not match:
         raise ConversionError("The model returned an incomplete drawing. Try a simpler image.")
     svg = match.group()
     if "<!" in svg and re.search(r"<!\s*(DOCTYPE|ENTITY)", svg, re.I):
         raise ConversionError("The drawing contained an unsupported XML declaration.")
     try:
-        root = ElementTree.fromstring(svg)
+        ElementTree.fromstring(svg)
     except ElementTree.ParseError as exc:
-        raise ConversionError("The model returned invalid SVG. Try a simpler image.") from exc
+        svg = _repair_xml(svg)
+        if svg is None:
+            raise ConversionError("The model returned invalid SVG. Try a simpler image.") from exc
+    svg = _fix_references(svg)
+    root = ElementTree.fromstring(svg)
     if root.tag == "svg":
         root.set("xmlns", "http://www.w3.org/2000/svg")
         svg = ElementTree.tostring(root, encoding="unicode")

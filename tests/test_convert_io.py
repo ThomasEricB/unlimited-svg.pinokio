@@ -30,5 +30,34 @@ class InputOutputTests(unittest.TestCase):
         self.assertIn('id="plate-2" fill="url(#plate)"', out)
 
 
+
+class RepairTests(unittest.TestCase):
+    def svg(self, inner):
+        return convert.extract_svg(f'<svg {NS} viewBox="0 0 10 10">{inner}</svg>').decode()
+
+    def test_leaked_control_markers_are_removed(self):
+        self.assertIn('<rect width="1" height="1"', self.svg('<|ref|><rect width="1" height="1"/><|/ref|>'))
+
+    def test_a_duplicate_attribute_keeps_the_first(self):
+        result = self.svg('<rect width="1" width="2" height="1"/>')
+        self.assertIn('width="1"', result)
+        self.assertNotIn('width="2"', result)
+
+    def test_a_bare_ampersand_is_escaped(self):
+        self.assertIn("A &amp; B", self.svg("<text>A & B</text>"))
+
+    def test_a_broken_tag_mid_file_keeps_what_follows(self):
+        result = self.svg('<rect width="1" height="1"/><path d="M0 0" fill="#f00" fill="#0f0" x=1/>'
+                          '<circle r="2"/>')
+        self.assertIn("<rect", result)
+        self.assertIn("<circle", result)
+
+    def test_a_dangling_paint_reference_finds_its_gradient(self):
+        result = self.svg('<defs><linearGradient id="skinGradient"/><linearGradient id="hair"/></defs>'
+                          '<rect fill="url(#skinGrad)"/><rect fill="url(#hairShine)"/><rect fill="url(#zz)"/>')
+        self.assertIn('fill="url(#skinGradient)"', result)
+        self.assertIn('fill="url(#hair)"', result)
+        self.assertIn('fill="url(#zz)"', result)  # nothing shares it: left alone
+
 if __name__ == "__main__":
     unittest.main()
