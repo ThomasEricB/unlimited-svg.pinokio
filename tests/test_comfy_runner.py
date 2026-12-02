@@ -22,6 +22,7 @@ class ComfySetupTests(unittest.TestCase):
     def test_install_probes_in_selected_environment_before_marking_ready(self):
         with TemporaryDirectory() as temp, patch.object(sys, "prefix", temp), \
                 patch.object(comfy, "checkout", return_value=Path(temp)), patch.object(comfy, "download"), \
+                patch.object(comfy, "fetch"), \
                 patch.object(comfy.subprocess, "run") as run:
             env = Path(temp) / "comfy-cu130"
             python = env / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")

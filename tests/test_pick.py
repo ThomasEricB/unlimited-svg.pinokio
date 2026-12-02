@@ -160,6 +160,94 @@ class ShapeSelectionTests(unittest.TestCase):
         self.assertEqual(piece.count("<rect"), 1)
         self.assertLess(pick.score(image, (body + piece + "</svg>").encode()), 0.01)
 
+    def test_the_close_ups_paper_is_not_taken(self):
+        image = two_squares_image()
+        # A grey drawing; a light wash over the whole crop, as the model
+        # draws for paper, lowers the difference but leaves a visible patch.
+        body = f'{HEAD}<rect width="1024" height="1024" fill="#999"/>{RED_SQUARE}\n'
+        window = (262, 150, 512, 400)
+        crop_svg = (f'{HEAD}<rect width="1024" height="1024" fill="#fff" opacity=".6"/>'
+                    '<rect x="205" y="205" width="614" height="614" fill="#00f"/></svg>')
+        piece = pick.place_drawing(body, image, window, crop_svg, "z0")
+        self.assertNotIn('opacity', piece)
+        self.assertEqual(piece.count("<rect"), 1)
+
+    def test_thin_hatching_counts_as_inside(self):
+        image = two_squares_image()
+        body = f"{HEAD}{RED_SQUARE}\n"
+        lines = "".join(f'<path d="M{x} 205V819" stroke="#00f" stroke-width="2"/>' for x in range(205, 820, 6))
+        # Two-unit strokes are far thinner than a pixel once placed.
+        share, _ = pick._share_inside(image, body, f'<g transform="{pick.placement(body, image, (262, 150, 512, 400))}">'
+                                      f'{lines}</g>', (262, 150, 512, 400))
+        self.assertGreater(share, 0.9)
+
+    def test_a_sparse_hatch_pattern_gets_the_images_tone_underneath(self):
+        # A dark shadow in the image; the model draws it as thin lines far apart.
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).rectangle((312, 200, 461, 349), fill="#404040")
+        body = f"{HEAD}{RED_SQUARE}\n"
+        window = (262, 150, 512, 400)
+        crop_svg = (f'{HEAD}<defs><pattern id="h" width="40" height="40" patternUnits="userSpaceOnUse">'
+                    '<path d="M0 0V40" stroke="#000" stroke-width="4"/></pattern></defs>'
+                    '<rect x="205" y="205" width="614" height="614" fill="url(#h)"/></svg>')
+        piece = pick.place_drawing(body, image, window, crop_svg, "z0")
+        self.assertIn('data-usvg-tone=""', piece)
+        self.assertIn('fill="url(#z0-h)"', piece)
+        plain = f'<g transform="{pick.placement(body, image, window)}">' + crop_svg[len(HEAD):-len("</svg>")] + "</g>"
+        self.assertLess(pick.score(image, (body + piece + "</svg>").encode()),
+                        pick.score(image, (body + plain + "</svg>").encode()))
+
+    def test_shading_that_darkens_across_a_shape_gets_a_gradient(self):
+        # A shadow light at the top and dark at the bottom, drawn as one
+        # sparse hatch pattern.
+        image = Image.new("RGB", (512, 512), "white")
+        draw = ImageDraw.Draw(image)
+        for row in range(150):
+            grey = 230 - row * 200 // 150
+            draw.line((312, 200 + row, 461, 200 + row), fill=(grey, grey, grey))
+        body = f"{HEAD}{RED_SQUARE}\n"
+        window = (262, 150, 512, 400)
+        crop_svg = (f'{HEAD}<defs><pattern id="h" width="40" height="40" patternUnits="userSpaceOnUse">'
+                    '<path d="M0 0V40" stroke="#000" stroke-width="4"/></pattern></defs>'
+                    '<rect x="205" y="205" width="614" height="614" fill="url(#h)"/></svg>')
+        piece = pick.place_drawing(body, image, window, crop_svg, "z0")
+        self.assertIn('<linearGradient id="z0-s0-t-v"', piece)
+        self.assertIn('fill="url(#z0-s0-t-v)"', piece)
+
+    def test_a_see_through_wash_is_not_taken_but_a_blush_is(self):
+        image = Image.new("RGB", (512, 512), "#999999")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((312, 200, 461, 349), fill="blue")
+        draw.ellipse((364, 160, 402, 198), fill="#cc6666")
+        body = f'{HEAD}<rect width="1024" height="1024" fill="#999"/>{RED_SQUARE}\n'
+        window = (262, 150, 512, 400)
+        # Crop canvas: 1024 units for 250 px. A light wash over the left half,
+        # the square, and a small see-through blush.
+        crop_svg = (f'{HEAD}<rect x="205" y="205" width="614" height="614" fill="#00f"/>'
+                    '<ellipse cx="300" cy="500" rx="250" ry="400" fill="#fff" opacity=".4"/>'
+                    '<circle cx="496" cy="120" r="80" fill="#c00" opacity=".6"/></svg>')
+        piece = pick.place_drawing(body, image, window, crop_svg, "z0")
+        self.assertIn('fill="#00f"', piece)
+        self.assertNotIn("<ellipse", piece)
+        self.assertIn("<circle", piece)
+
+    def test_pale_hatching_is_darkened_with_more_lines_not_grey(self):
+        # Ink hatching: dark lines 5 px apart. The model draws it with lines
+        # 20 units (10 px) apart.
+        image = Image.new("RGB", (512, 512), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(312, 462, 5):
+            draw.line((x, 200, x, 349), fill="black", width=2)
+        body = f"{HEAD}{RED_SQUARE}\n"
+        window = (262, 150, 512, 400)
+        crop_svg = (f'{HEAD}<defs><pattern id="h" width="40" height="40" patternUnits="userSpaceOnUse">'
+                    '<path d="M0 0V40" stroke="#000" stroke-width="8"/></pattern></defs>'
+                    '<rect x="205" y="205" width="614" height="614" fill="url(#h)"/></svg>')
+        piece = pick.place_drawing(body, image, window, crop_svg, "z0")
+        # Extra hatching copies, and no grey underlay.
+        self.assertRegex(piece, r'<pattern patternTransform="[^"]+" id="z0-s0-')
+        self.assertNotRegex(piece, r'fill="(?:#[0-9a-f]{6}|url\(#z0-s0-t-[vh]\))"[^>]*data-usvg-tone')
+
     def test_nothing_is_placed_when_no_shape_helps(self):
         image = two_squares_image()
         body = f'{HEAD}{RED_SQUARE}<rect {BLUE_SQUARE} fill="#00f"/>\n'
@@ -190,6 +278,106 @@ class FakeSession:
         return text if done(text) else None
 
 
+class TextureTests(unittest.TestCase):
+    def test_a_hatched_object_is_found_as_one_area(self):
+        # Pencil hatching: thin dark strokes on paper, missing from the drawing.
+        image = Image.new("RGB", (512, 512), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(150, 350, 6):
+            draw.line((x, 200, x + 40, 330), fill="black", width=2)
+        regions = pick.problem_regions(image, EMPTY.encode(), threshold=0.1, min_area=0.002)
+        self.assertTrue(regions)
+        x0, y0, x1, y1 = regions[0].box
+        self.assertTrue(x0 < 0.33 and x1 > 0.7 and y0 < 0.42 and y1 > 0.62, regions[0].box)
+
+
+class RemovalTests(unittest.TestCase):
+    def test_drawn_elements_skip_definitions_and_open_groups(self):
+        body = (f'{HEAD}<defs><path id="p" d="M0 0"/></defs>\n'
+                '  <g fill="red">\n    <rect width="1" height="1"/>\n  </g>\n'
+                '  <circle r="2"/>\n  <g>\n    <rect width="3" height="3"/>\n')
+        spans = [body[start:end] for start, end in pick.drawn_elements(body)]
+        self.assertEqual(spans, ['  <g fill="red">\n    <rect width="1" height="1"/>\n  </g>\n',
+                                 '    <rect width="1" height="1"/>\n', '  <circle r="2"/>\n',
+                                 '    <rect width="3" height="3"/>\n'])
+
+    def test_hatching_and_its_tone_underlay_are_removed_together(self):
+        shape = '<rect x="1" y="1" width="9" height="9" fill="url(#h)"/>'
+        toned = ('<defs><linearGradient id="t-v"><stop stop-color="#444"/></linearGradient></defs>'
+                 + pick.underlay(shape, "url(#t-v)") + shape)
+        body = f'{HEAD}<defs><pattern id="h"/></defs>\n  {toned}\n  <circle r="2"/>\n'
+        spans = [body[start:end] for start, end in pick.with_underlays(body, pick.drawn_elements(body))]
+        self.assertEqual(spans, [toned, '  <circle r="2"/>\n'])
+
+    def test_earlier_repairs_are_not_candidates_for_removal(self):
+        body = (f'{HEAD}  <circle r="2"/>\n  <g id="usvg-zoom0" transform="scale(1)"><rect width="1" height="1"/></g>\n')
+        spans = [body[start:end] for start, end in pick.with_underlays(body, pick.drawn_elements(body))]
+        self.assertEqual(spans, ['  <circle r="2"/>\n'])
+
+    def test_without_merges_nested_spans(self):
+        self.assertEqual(pick.without("abcdefgh", [(1, 6), (2, 3), (7, 8)]), "ag")
+
+    def test_repair_takes_out_a_wrong_shape_of_the_drawing(self):
+        streamed = []
+
+        def rewind(length):
+            text = "".join(streamed)[:length]
+            streamed[:] = [text]
+
+        stray = '  <circle cx="512" cy="150" r="90" fill="#0a0"/>\n'
+        body = f'{HEAD}{RED_SQUARE}\n{stray}<rect {BLUE_SQUARE} fill="#00f"/>\n'
+        streamed.append(body)
+        result = comfy_runner._Repair(FakeSession([None] * 40), two_squares_image(), body, streamed.append,
+                                      on_rewind=rewind).run()
+        self.assertEqual(result, body.replace(stray, ""))
+        # The preview was rewound to the stray shape and rewritten without it.
+        self.assertEqual("".join(streamed), result)
+
+    def test_a_right_line_drawn_a_little_off_stays(self):
+        image = Image.new("RGB", (512, 512), "white")
+        draw = ImageDraw.Draw(image)
+        draw.line((150, 100, 150, 400), fill="black", width=4)
+        # The drawing's line is 10 px (20 units) right of the image's; the
+        # second line is stray.
+        near = '  <path d="M320 200V800" stroke="#000" stroke-width="8"/>\n'
+        stray = '  <path d="M800 200V800" stroke="#000" stroke-width="8"/>\n'
+        body = f"{HEAD}{near}{stray}"
+        result = comfy_runner._Repair(FakeSession([None] * 40), image, body, None).run()
+        self.assertIn(near, result)
+        self.assertNotIn(stray, result)
+
+    def test_the_drawings_own_pale_hatching_gets_the_images_tone(self):
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).rectangle((312, 200, 461, 349), fill="#404040")
+        hatched = '  <rect x="624" y="400" width="300" height="300" fill="url(#h)"/>\n'
+        body = (f'{HEAD}<defs><pattern id="h" width="40" height="40" patternUnits="userSpaceOnUse">'
+                f'<path d="M0 0V40" stroke="#000" stroke-width="4"/></pattern></defs>\n{hatched}')
+        result = comfy_runner._Repair(FakeSession([None] * 40), image, body, None).run()
+        # The pale hatching gets the shadow's tone, by heavier hatching or
+        # a tone under it.
+        self.assertIn('data-usvg-tone=""', result)
+        self.assertLess(pick.score(image, (result + "</svg>").encode()),
+                        pick.score(image, (body + "</svg>").encode()) / 2)
+
+    def test_a_right_shape_stays_even_where_it_is_half_wrong(self):
+        # The red square is drawn twice as wide: removing it would uncover
+        # white where red belongs, so it stays.
+        body = f'{HEAD}<rect x="100" y="400" width="600" height="300" fill="#f00"/>\n<rect {BLUE_SQUARE} fill="#00f"/>\n'
+        result = comfy_runner._Repair(FakeSession([None] * 40), two_squares_image(), body, None).run()
+        self.assertIn('width="600"', result)
+
+
+class SmallObjectTests(unittest.TestCase):
+    def test_a_small_missing_object_is_repaired(self):
+        # A small square is wrong by far less than a large one in all, but a
+        # perfect repair of it must still be kept.
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).rectangle((300, 300, 315, 315), fill="blue")
+        body = f'{HEAD}<defs><rect id="b" x="600" y="600" width="32" height="32"/></defs>\n'
+        result = comfy_runner._Repair(FakeSession([None] * 40), image, body, None).run()
+        self.assertIn('<use href="#b"', result)
+
+
 class RepairTests(unittest.TestCase):
     def repair(self, body, answers, zoom=None):
         streamed = []
@@ -203,7 +391,7 @@ class RepairTests(unittest.TestCase):
         region = pick.problem_regions(two_squares_image(), (body + "</svg>").encode())[0]
         window = pick.zoom_window(two_squares_image(), region)
 
-        def draw_crop(crop):
+        def draw_crop(crop, negative=None, on_text=None, on_rewind=None):
             crops.append(crop.size)
             w, h = crop.size
             side = max(w, h)
@@ -224,6 +412,63 @@ class RepairTests(unittest.TestCase):
         self.assertTrue(result.endswith('  <use href="#b" fill="#0000ff"/>\n'))
         self.assertEqual(session.fed, [result[len(body):]])
         self.assertEqual("".join(streamed), result[len(body):])
+
+    def test_finish_ends_the_repair_with_the_drawing_so_far(self):
+        import threading
+        finish = threading.Event()
+        finish.set()
+        body = f"{HEAD}{RED_SQUARE}\n"
+        result = comfy_runner._Repair(FakeSession([]), two_squares_image(), body, None, finish=finish).run()
+        self.assertEqual(result, body)
+
+    def test_an_error_in_the_repair_keeps_the_drawing_so_far(self):
+        def broken_zoom(crop, negative=None, on_text=None, on_rewind=None):
+            raise RuntimeError("boom")
+
+        body = f"{HEAD}{RED_SQUARE}\n"
+        result = comfy_runner._Repair(FakeSession([]), two_squares_image(), body, None, broken_zoom).run()
+        self.assertEqual(result, body)
+
+    def test_finer_levels_repair_what_the_coarse_level_cannot_see(self):
+        # A pale square differs from white by less than the coarse threshold.
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).rectangle((312, 200, 461, 349), fill="#c8c8ff")
+        body = f'{HEAD}<defs><rect id="b" {BLUE_SQUARE}/></defs>\n'
+        self.assertEqual(pick.problem_regions(image, (body + "</svg>").encode()), [])
+        result = comfy_runner._Repair(FakeSession([]), image, body, None).run()
+        self.assertIn('<use href="#b" fill="#c8c8ff"/>', result)
+
+    def test_close_up_streams_into_the_preview_and_is_taken_back(self):
+        streamed = []
+
+        def rewind(length):
+            text = "".join(streamed)[:length]
+            streamed[:] = [text]
+
+        body = f"{HEAD}{RED_SQUARE}\n"
+        repair = comfy_runner._Repair(FakeSession([]), two_squares_image(), body, streamed.append,
+                                      on_rewind=rewind)
+        streamed.append(body)
+        show, take_back, end = repair._zoom_preview("scale(0.5)")
+        for fragment in ('<svg viewBox="0 0 1024 1024">', "<path d='M0 0'/>", "<path d='M9 9'/>"):
+            show(fragment)
+        self.assertEqual("".join(streamed), body + "  <g transform=\"scale(0.5)\"><path d='M0 0'/><path d='M9 9'/>")
+        take_back(len('<svg viewBox="0 0 1024 1024">') + len("<path d='M0 0'/>"))
+        show("</svg>")
+        self.assertEqual("".join(streamed), body + "  <g transform=\"scale(0.5)\"><path d='M0 0'/>")
+        end()
+        self.assertEqual("".join(streamed), body)
+
+    def test_close_up_preview_is_cut_to_the_repaired_area(self):
+        streamed = []
+        body = f"{HEAD}{RED_SQUARE}\n"
+        repair = comfy_runner._Repair(FakeSession([]), two_squares_image(), body, streamed.append,
+                                      on_rewind=lambda length: None)
+        show, _, _ = repair._zoom_preview("scale(0.5)", (10, 20, 110, 220))
+        show('<svg viewBox="0 0 1024 1024"><path d="M0 0"/>')
+        self.assertEqual("".join(streamed),
+                         '  <clipPath id="usvg-close-up"><rect x="10.0" y="20.0" width="100.0" height="200.0"/>'
+                         '</clipPath><g clip-path="url(#usvg-close-up)"><g transform="scale(0.5)"><path d="M0 0"/>')
 
     def test_model_traces_a_missing_shape_from_its_corner(self):
         body = f"{HEAD}{RED_SQUARE}\n"
