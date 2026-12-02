@@ -120,7 +120,34 @@ def extract_svg(text):
             attr = key.rsplit("}", 1)[-1].lower()
             if attr.startswith("on") or (attr in {"href", "src"} and not value.strip().startswith("#")):
                 raise ConversionError("The drawing contains an unsupported link or event.")
-    return svg.encode("utf-8")
+    return _unique_ids(svg).encode("utf-8")
+
+
+_ID = re.compile(r'(?<=\s)id="([^"]*)"')
+
+
+def _unique_ids(svg):
+    """Rename repeated ids after their first use.
+
+    The model sometimes gives a gradient and a later group the same id.
+    Browsers resolve url(#id) to the first element but resvg does not, so the
+    fill vanished in some renderers (baidu/Unlimited-SVG issue #8). Renaming
+    the later ones keeps what browsers show and makes every renderer agree."""
+    taken = set(_ID.findall(svg))
+    seen = set()
+
+    def rename(match):
+        name = match.group(1)
+        if name not in seen:
+            seen.add(name)
+            return match.group()
+        number = 2
+        while f"{name}-{number}" in taken:
+            number += 1
+        taken.add(f"{name}-{number}")
+        return f'id="{name}-{number}"'
+
+    return _ID.sub(rename, svg)
 
 
 class Converter:
