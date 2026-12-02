@@ -163,7 +163,9 @@ class Converter:
             if self.model is None:
                 from comfy_runner import ComfyRunner
                 self.model = ComfyRunner(self.directory)
-            return extract_svg(self.model.generate(image, on_text, on_rewind))
+            import pick
+            svg = extract_svg(self.model.generate(image, on_text, on_rewind))
+            return pick.crop_to_aspect(svg, *image.size)
 
         if self.kind == "gguf":
             if self.model is None:
