@@ -68,12 +68,27 @@ def _generate_with_preview(generate, tokenizer, on_text, inputs, **kwargs):
     return ids
 
 
+def _eight_bit_gray(image):
+    """Scale 16-bit grayscale to 8 bits; Pillow's RGB conversion clips it to white.
+
+    From baidu/Unlimited-SVG PR #9. A PNG transparency key is applied at the
+    original sample depth and becomes white, where transparency is composited."""
+    if image.mode not in ("I;16", "I;16L", "I;16B", "I;16N"):
+        return image
+    samples = image.convert("I")
+    key = samples.info.pop("transparency", None)
+    levels = [(value + 128) // 257 for value in range(65536)]
+    if key is not None:
+        levels[key] = 255
+    return samples.point(levels, mode="L")
+
+
 def read_image(data):
     try:
         with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP"]) as source:
             if source.width * source.height > 24_000_000:
                 raise ValueError("Use an image with at most 24 megapixels.")
-            rgba = ImageOps.exif_transpose(source).convert("RGBA")
+            rgba = _eight_bit_gray(ImageOps.exif_transpose(source)).convert("RGBA")
             rgb = Image.new("RGB", rgba.size, "white")
             rgb.paste(rgba, mask=rgba.getchannel("A"))
             return rgb
