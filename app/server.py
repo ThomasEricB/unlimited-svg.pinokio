@@ -6,7 +6,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from urllib.parse import urlsplit
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -33,6 +33,8 @@ except RuntimeError as exc:
     raise
 worker = ThreadPoolExecutor(max_workers=1)
 busy = Lock()
+# Set by POST /api/finish: the running repair stops and returns its drawing so far.
+finish = Event()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -83,7 +85,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise BrokenPipeError("Preview client disconnected")
                 pending.append({"rewind": length})
 
-        generation = worker.submit(converter.generate, image, collect, rewind)
+        def status(message):
+            with lock:
+                if closed:
+                    raise BrokenPipeError("Preview client disconnected")
+                pending.append({"status": message})
+
+        generation = worker.submit(converter.generate, image, collect, rewind, status, finish)
         try:
             while True:
                 done, _ = wait((generation,), timeout=PREVIEW_INTERVAL)
@@ -122,7 +130,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, asset.read_bytes(), ASSETS[path])
 
     def do_POST(self):
-        if urlsplit(self.path).path != "/api/convert":
+        path = urlsplit(self.path).path
+        if path == "/api/finish":
+            # Only meaningful while a conversion runs; harmless otherwise.
+            if busy.locked():
+                finish.set()
+            return self.reply(200, finishing=busy.locked())
+        if path != "/api/convert":
             return self.reply(404, error="Unknown endpoint.")
         if self.headers.get_content_type() not in {"image/png", "image/jpeg", "image/webp", "application/octet-stream"}:
             return self.reply(415, error="Send a PNG, JPEG, or WebP image.")
@@ -136,6 +150,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, error="Send one image with a Content-Length header.")
         if not busy.acquire(blocking=False):
             return self.reply(409, error="Another conversion is running. Try again when it finishes.")
+        finish.clear()
         try:
             try:
                 self.connection.settimeout(60)
@@ -159,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                 svg = self.stream_image(image)
                 self.record(svg=svg.decode("utf-8"))
             else:
-                svg = worker.submit(converter.generate, image).result()
+                svg = worker.submit(converter.generate, image, None, None, None, finish).result()
                 self.send(200, svg, "image/svg+xml")
             return
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):

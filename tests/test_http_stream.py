@@ -50,7 +50,7 @@ class StreamTests(unittest.TestCase):
         finish = threading.Event()
         svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="7"/></svg>'
 
-        def generate(image, on_text, on_rewind=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
             on_text('<svg xmlns="http://www.w3.org/2000/svg">\n')
             if not finish.wait(5):
                 raise AssertionError("Preview was buffered")
@@ -68,7 +68,7 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(json.loads(response.read()), {"svg": svg})
 
     def test_generation_error_is_a_terminal_record(self):
-        def generate(image, on_text, on_rewind=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
             on_text("<svg>")
             raise ConversionError("Incomplete drawing")
 
@@ -79,7 +79,7 @@ class StreamTests(unittest.TestCase):
     def test_rewind_reaches_client_in_order(self):
         svg = '<svg xmlns="http://www.w3.org/2000/svg"/>'
 
-        def generate(image, on_text, on_rewind=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
             on_text("<svg>")
             on_text("</svg")
             on_rewind(5)
@@ -90,6 +90,28 @@ class StreamTests(unittest.TestCase):
             records = [json.loads(line) for line in self.post().read().splitlines()]
         self.assertEqual(records, [{"text": "<svg></svg"}, {"rewind": 5},
                                    {"text": "<path/></svg>"}, {"svg": svg}])
+
+    def test_status_streams_and_finish_reaches_a_running_repair(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"/>'
+        started = threading.Event()
+
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+            on_status("Repair round 1")
+            started.set()
+            if not finish_event.wait(5):
+                raise AssertionError("Finish never arrived")
+            return svg.encode()
+
+        with patch.object(self.server.converter, "generate", side_effect=generate):
+            response = self.post()
+            self.assertTrue(started.wait(5))
+            conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("POST", "/api/finish")
+            self.assertEqual(json.loads(conn.getresponse().read()), {"finishing": True})
+            records = [json.loads(line) for line in response.read().splitlines()]
+        self.assertEqual(records, [{"status": "Repair round 1"}, {"svg": svg}])
+        self.assertFalse(self.server.busy.locked())
 
     def test_slow_writer_does_not_block_generation_or_lose_deltas(self):
         writing = threading.Event()
@@ -106,7 +128,7 @@ class StreamTests(unittest.TestCase):
                     raise AssertionError("Test did not release the writer")
             record(handler, **fields)
 
-        def generate(image, on_text, on_rewind=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
             on_text(chunks[0])
             if not writing.wait(5):
                 raise AssertionError("Initial preview never reached the writer")
@@ -133,7 +155,7 @@ class StreamTests(unittest.TestCase):
         cleaned_up = threading.Event()
         svg = "<svg/>"
 
-        def generate(image, on_text, on_rewind=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
             if cleaned_up.is_set():
                 return svg.encode()
             deadline = time.monotonic() + 5

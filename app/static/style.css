@@ -271,6 +271,10 @@ h1 {
   padding: 12px 19px;
   min-height: 44px;
 }
+.run {
+  display: flex;
+  gap: 14px;
+}
 .primary {
   background: var(--blue);
   border: 1px solid var(--blue);
@@ -353,6 +357,9 @@ h1 {
   }
   .actions button {
     min-width: 0;
+  }
+  .run {
+    flex: 1;
   }
   .primary {
     flex: 1;

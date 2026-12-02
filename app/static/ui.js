@@ -8,6 +8,7 @@ const original = byId("original");
 let preview = byId("vector");
 const convert = byId("convert");
 const download = byId("download");
+const finish = byId("finish");
 const statusLine = byId("status");
 let sourceFile = null;
 let sourceUrl = "";
@@ -183,6 +184,11 @@ async function readDrawing(response) {
           lastFrame = "";
           byId("result-detail").textContent = "Filling in missed shapes…";
           status("Comparing the drawing with your image and adding what it missed.");
+          finish.hidden = false;
+          continue;
+        }
+        if (typeof event.status === "string") {
+          if (!finish.disabled) status(event.status);
           continue;
         }
         if (typeof event.text === "string" && event.text.length) {
@@ -245,12 +251,21 @@ convert.onclick = async () => {
       true,
     );
   } finally {
+    finish.hidden = true;
+    finish.disabled = false;
     output.classList.remove("working");
     output.removeAttribute("aria-busy");
     convert.firstChild.textContent = "Convert ";
     converting = false;
     controls();
   }
+};
+
+finish.onclick = async () => {
+  // The repair ends at its next safe point and the drawing so far is kept.
+  finish.disabled = true;
+  status("Finishing with the drawing so far…");
+  await fetch("/api/finish", { method: "POST" }).catch(() => {});
 };
 
 download.onclick = () => {

@@ -157,14 +157,15 @@ class Converter:
         self.model = None
         self.processor = None
 
-    def generate(self, image, on_text=None, on_rewind=None):
-        """Return the SVG bytes. on_rewind(length) takes back streamed text after length characters."""
+    def generate(self, image, on_text=None, on_rewind=None, on_status=None, finish=None):
+        """Return the SVG bytes. on_rewind(length) takes back streamed text after length
+        characters; on_status gets repair progress, and setting `finish` ends the repair early."""
         if self.kind == "comfy":
             if self.model is None:
                 from comfy_runner import ComfyRunner
                 self.model = ComfyRunner(self.directory)
             import pick
-            svg = extract_svg(self.model.generate(image, on_text, on_rewind))
+            svg = extract_svg(self.model.generate(image, on_text, on_rewind, on_status=on_status, finish=finish))
             return pick.crop_to_aspect(svg, *image.size)
 
         if self.kind == "gguf":
