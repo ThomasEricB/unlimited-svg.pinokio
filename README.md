@@ -31,7 +31,19 @@ Fresh installs on other older NVIDIA configurations, AMD, Intel and CPU-only mac
 
 Install uses Pinokio's selected GPU, CUDA visibility and the driver version. Modern NVIDIA installs download the matching PyTorch CUDA runtime, the ComfyUI dependencies and the checkpoint. The T4 install reuses available runtime libraries and fetches missing libraries as wheels. Both NVIDIA paths run an image-generation probe before activating the backend.
 
-The input limit is **20 MiB and 24 megapixels**. The converter processes images locally, preserves their aspect ratio on a square working canvas, and composites transparency over white.
+### Filling in what the model missed
+
+On busy artwork the model often stops early: letters are outlined but never filled, or a shape is left black. On NVIDIA GPUs with the ComfyUI backend the converter repairs this inside the same generation. When the model is about to close the SVG, the app renders the drawing, compares it with your image and finds the areas that are clearly wrong. For each one, largest first, it tries three kinds of shape:
+
+- **Zoomed drawing.** The whole wrong object and its surroundings are cut out of your image and drawn again on their own. The model draws far better when an object fills its canvas; [hanxiao/unlimited-svg-mlx](https://github.com/hanxiao/unlimited-svg-mlx) measured that resolution is the one lever that improves its drawings. Its shapes are then added one by one, and only those that lie at the repaired object and bring the drawing closer to your image are kept. Whole shapes keep edges crisp and a word in one style. Used for large missing areas in images with enough pixels.
+- **Defined shape.** A shape the drawing already defines in `<defs>` but never drew, with a fill from the drawing or your image.
+- **Traced path.** The model traces a new path starting at the area's corner.
+
+The fills tried are the drawing's own gradients and colours, the model's choice and your image's colour there. Each shape is rendered and kept only if the drawing clearly gets closer to your image; otherwise it is taken back. Drawings that already match are not changed. The repair stops after 60 seconds.
+
+Greedy decoding can repeat one shape forever on photos and pixel art. When that happens, the drawing is rewound to the last complete shape before the repetition and continues with sampling at temperature 0.6, as Baidu recommends for photos. The SVG canvas is finally trimmed to your image's aspect ratio.
+
+The input limit is **20 MiB and 24 megapixels**. The converter processes images locally, preserves their aspect ratio on a square working canvas, and composites transparency over white. 16-bit grayscale PNGs are scaled to 8 bits first, so they keep their tones instead of turning white. When the model gives two elements the same id, the later ones are renamed, so every renderer shows what browsers show.
 
 ## Update or reset
 
@@ -46,9 +58,9 @@ Use the URL Pinokio shows under **Open Web UI**. Replace port `12345` in the exa
 | `GET /api/status` | JSON with the active backend (`mlx`, `comfy`, `gguf`, or an earlier `fp8` / `fp16` installation) and a `busy` boolean. |
 | `POST /api/convert` | Send the raw image bytes with a content length and a content type of `image/png`, `image/jpeg`, `image/webp`, or `application/octet-stream`. A successful response contains the SVG as `image/svg+xml`. |
 
-To follow a drawing as it is generated, add `Accept: application/x-ndjson` to the same POST. Each newline-delimited JSON record has a `text` field containing the next fragment of model output. The terminal record has either an `svg` field containing the complete validated drawing or an `error` field. Only the terminal SVG is ready to save.
+To follow a drawing as it is generated, add `Accept: application/x-ndjson` to the same POST. Each newline-delimited JSON record has a `text` field containing the next fragment of model output. A record with a `rewind` field (for example `{"rewind": 5314}`) means the app took back text: keep only the first `rewind` characters received so far, then append later `text` fragments. The terminal record has either an `svg` field containing the complete validated drawing or an `error` field. Only the terminal SVG is ready to save.
 
-Errors include a JSON `error` message. HTTP 409 means another conversion is running. HTTP 422 means the model produced an incomplete or invalid drawing.
+Errors include a JSON `error` message. HTTP 400 means an unreadable image. HTTP 409 means another conversion is running. HTTP 422 means the model produced an incomplete or invalid drawing.
 
 On the T4 GGUF path the Pinokio terminal prints the selected model, device and total request time.
 
@@ -69,7 +81,7 @@ request = Request(
     data=Path("input.png").read_bytes(),
     headers={"Content-Type": "image/png"},
 )
-with urlopen(request) as response:
+with urlopen(request, timeout=600) as response:
     Path("drawing.svg").write_bytes(response.read())
 ```
 
