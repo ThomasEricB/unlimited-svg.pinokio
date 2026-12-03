@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from xml.etree import ElementTree
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
@@ -130,6 +131,16 @@ class ZoomTests(unittest.TestCase):
         self.assertLess(pick.score(image, (body + piece + "</svg>").encode()), 0.01)
 
 
+class FillTests(unittest.TestCase):
+    def test_a_fading_gradient_is_not_offered_as_a_fill(self):
+        svg = (f'{HEAD}<defs><linearGradient id="light"><stop stop-color="#fff" stop-opacity=".5"/>'
+               '</linearGradient><linearGradient id="skin"><stop stop-color="#fc9"/></linearGradient></defs>')
+        region = pick.problem_regions(two_squares_image(), (f"{HEAD}{RED_SQUARE}</svg>").encode())[0]
+        options = pick.fill_options(svg, "#123456", region)
+        self.assertIn("url(#skin)", options)
+        self.assertNotIn("url(#light)", options)
+
+
 class PathEndTests(unittest.TestCase):
     def test_path_end(self):
         self.assertIsNone(comfy_runner._path_end("H9V8"))
@@ -177,7 +188,7 @@ class ShapeSelectionTests(unittest.TestCase):
         body = f"{HEAD}{RED_SQUARE}\n"
         lines = "".join(f'<path d="M{x} 205V819" stroke="#00f" stroke-width="2"/>' for x in range(205, 820, 6))
         # Two-unit strokes are far thinner than a pixel once placed.
-        share, _ = pick._share_inside(image, body, f'<g transform="{pick.placement(body, image, (262, 150, 512, 400))}">'
+        share, _ = pick.share_inside(image, body, f'<g transform="{pick.placement(body, image, (262, 150, 512, 400))}">'
                                       f'{lines}</g>', (262, 150, 512, 400))
         self.assertGreater(share, 0.9)
 
@@ -247,6 +258,54 @@ class ShapeSelectionTests(unittest.TestCase):
         # Extra hatching copies, and no grey underlay.
         self.assertRegex(piece, r'<pattern patternTransform="[^"]+" id="z0-s0-')
         self.assertNotRegex(piece, r'fill="(?:#[0-9a-f]{6}|url\(#z0-s0-t-[vh]\))"[^>]*data-usvg-tone')
+
+    def test_a_shape_cut_off_by_the_crop_is_not_taken(self):
+        # A wide blue band, which the crop cuts on its right side inside the
+        # image: its straight cut edge would show as a seam.
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).rectangle((312, 200, 511, 349), fill="blue")
+        body = f"{HEAD}{RED_SQUARE}\n"
+        band = '<rect x="307" y="205" width="717" height="614" fill="#00f"/>'
+        crop_svg = f"{HEAD}{band}</svg>"
+        # 200 x 250 px crop: its 200 px sit at 102-922 units of the square
+        # canvas, and the band runs on past 922.
+        self.assertIsNone(pick.place_drawing(body, image, (262, 150, 462, 400), crop_svg, "z0"))
+        # Where the crop ends at the image's own border, nothing continues.
+        self.assertIsNotNone(pick.place_drawing(body, image, (262, 150, 512, 400), crop_svg, "z0"))
+
+    def test_a_smooth_tone_over_hatching_does_not_keep_its_texture(self):
+        image = Image.new("RGB", (512, 512), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(312, 462, 6):
+            draw.line((x, 200, x, 349), fill="black", width=2)
+        x, y, w, h = pick._image_box(*image.size, pick.SIDE)
+        target = pick._Target(image, w, h)
+        mask = np.zeros((h, w), bool)
+        mask[100:174, 156:230] = True
+        grey = np.full((h, w, 3), 170.0, np.float32)
+        hatched = np.asarray(image.resize((w, h)), dtype=np.float32)
+        self.assertFalse(pick._keeps_texture(grey, target, mask))
+        self.assertTrue(pick._keeps_texture(hatched, target, mask))
+
+    def test_a_flat_shape_over_hatching_is_refused_as_a_smear(self):
+        image = Image.new("RGB", (512, 512), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(312, 462, 6):
+            draw.line((x, 200, x, 349), fill="black", width=2)
+        overlay = pick.Overlay(image, f"{HEAD}{RED_SQUARE}\n")
+        flat = f'<rect {BLUE_SQUARE} fill="#aaa"/>'
+        lines = "".join(f'<path d="M{x} 400V700" stroke="#000" stroke-width="4"/>' for x in range(624, 924, 12))
+        self.assertLess(overlay.score(flat), overlay.score(""))  # closer in colour...
+        self.assertEqual(overlay.acceptable(flat), pick.FAILED)  # ...but a smear
+        self.assertNotEqual(overlay.acceptable(lines), pick.FAILED)
+
+    def test_a_small_grey_see_through_shape_is_not_taken(self):
+        image = Image.new("RGB", (512, 512), "#999999")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((364, 160, 402, 198), fill="#666666")
+        body = f'{HEAD}<rect width="1024" height="1024" fill="#999"/>\n'
+        crop_svg = f'{HEAD}<circle cx="496" cy="120" r="80" fill="#000" opacity=".6"/></svg>'
+        self.assertIsNone(pick.place_drawing(body, image, (262, 150, 512, 400), crop_svg, "z0"))
 
     def test_nothing_is_placed_when_no_shape_helps(self):
         image = two_squares_image()
@@ -469,6 +528,19 @@ class RepairTests(unittest.TestCase):
         self.assertEqual("".join(streamed),
                          '  <clipPath id="usvg-close-up"><rect x="10.0" y="20.0" width="100.0" height="200.0"/>'
                          '</clipPath><g clip-path="url(#usvg-close-up)"><g transform="scale(0.5)"><path d="M0 0"/>')
+
+    def test_no_close_up_where_only_the_tone_differs(self):
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).rectangle((150, 150, 350, 350), fill="#555555")
+        body = f'{HEAD}<rect x="300" y="300" width="400" height="400" fill="#999"/>\n'
+        crops = []
+        comfy_runner._Repair(FakeSession([None] * 40), image, body, None,
+                             lambda crop, *args, **kwargs: crops.append(crop)).run()
+        self.assertEqual(crops, [])
+
+    def test_regions_know_what_the_drawing_misses(self):
+        missing = pick.problem_regions(two_squares_image(), (f"{HEAD}{RED_SQUARE}</svg>").encode())[0]
+        self.assertGreater(missing.missing, 0.05)
 
     def test_model_traces_a_missing_shape_from_its_corner(self):
         body = f"{HEAD}{RED_SQUARE}\n"

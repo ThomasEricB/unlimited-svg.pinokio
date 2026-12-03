@@ -24,6 +24,10 @@ REGION_THRESHOLD = 0.2
 REGION_MIN_AREA = 0.002
 # Colours the source is reduced to when grouping wrong pixels into regions.
 REGION_COLOURS = 12
+# Edge strength that counts as a clear edge, and the pixels within which a
+# drawn edge counts as the same edge, when finding what the drawing misses.
+STRONG_EDGE = 0.25
+EDGE_NEAR = 2
 # Hatched or textured objects alternate dark strokes and light paper, so
 # grouping by colour cuts them into specks. The difference smoothed over this
 # many pixels (at REGION_SIDE) finds them as one area.
@@ -59,8 +63,20 @@ HATCH_SHARE = 0.6
 # How much thicker the lines of bolder hatching are: the model draws
 # hatching a quarter of a pixel wide, where ink hatching covers half the paper.
 BOLD = (2.5, 5.0, 8.0)
-# Least share of a close-up's canvas a see-through shape covers to be a wash.
-WASH_AREA = 0.05
+# A see-through close-up shape is taken only on less than this share of the
+# image where the image is at least this colourful (channel spread): a blush.
+SMALL_DETAIL = 0.01
+COLOURFUL = 0.1
+# Share of a crop side a close-up shape may run along before it counts as
+# cut off by the crop: its straight edge would show as a seam.
+CUT_SHARE = 0.25
+# Shading must keep this share of the image's texture where it paints, so
+# crisp hatching is never turned into a smooth grey...
+TEXTURE_KEEP = 0.6
+# ...where the image has at least this much texture (mean edge strength).
+TEXTURED = 0.05
+# Pixels in from a shape's outline where its texture is measured.
+TEXTURE_INSET = 3
 # Weight of the edge-map difference in score(), and how much the edge maps
 # are softened (pixels) before comparing.
 EDGE_WEIGHT = 0.5
@@ -177,6 +193,9 @@ class Region:
     box: tuple
     mask: np.ndarray = field(repr=False)
     extent: tuple = None
+    # Share of the area where the image has a clear edge (an outline, a
+    # stroke, an object's border) and the drawing has none nearby.
+    missing: float = 0.0
 
 
 def _arrays(image, svg, side):
@@ -201,6 +220,11 @@ def problem_regions(image, svg, side=REGION_SIDE, threshold=REGION_THRESHOLD, mi
     a, b, (ox, oy) = _arrays(image, svg, side)
     diff = np.abs(a - b).mean(axis=2)
     wrong = diff > threshold
+    drawn_edges = _edges(a * 255.0) > STRONG_EDGE
+    absent = (_edges(b * 255.0) > STRONG_EDGE) & ~ndimage.binary_dilation(drawn_edges, iterations=EDGE_NEAR)
+
+    def missing(part):
+        return float(absent[ndimage.binary_dilation(part, iterations=3)].mean())
     # Group by the image's colours before blurring: blurred edges are in-between
     # shades that would split one shape into rings of different colours.
     _, _, sharp_w, sharp_h = _image_box(*image.size, side)
@@ -237,7 +261,7 @@ def problem_regions(image, svg, side=REGION_SIDE, threshold=REGION_THRESHOLD, mi
             owners = owners[owners > 0]
             if owners.size:
                 extent = bounds(*np.nonzero(objects == np.bincount(owners).argmax()))
-            regions.append(Region(weight, weight / diff.size, points, colour, box, part, extent))
+            regions.append(Region(weight, weight / diff.size, points, colour, box, part, extent, missing(part)))
             covered |= part
     # Whole objects the colour groups missed, such as a hatched scarf.
     textured = ndimage.gaussian_filter(diff, TEXTURE_SIGMA) > threshold
@@ -259,7 +283,7 @@ def problem_regions(image, svg, side=REGION_SIDE, threshold=REGION_THRESHOLD, mi
                 points.append(point)
         colour = "#%02x%02x%02x" % tuple(int(round(c * 255)) for c in sharp[ys, xs].mean(axis=0))
         weight = float(diff[part].sum())
-        regions.append(Region(weight, weight / diff.size, points, colour, box, part, box))
+        regions.append(Region(weight, weight / diff.size, points, colour, box, part, box, missing(part)))
     regions.sort(key=lambda region: region.weight, reverse=True)
     return regions
 
@@ -302,10 +326,13 @@ def canvas_point(svg_text, fx, fy):
 
 def fill_options(svg_text, model_fill, region, limit=6):
     """Fills to try for a repair: the model's choice, the image's colour there,
-    every gradient or pattern the drawing defines and its most used flat fills."""
+    every gradient or pattern the drawing defines and its most used flat fills.
+    Gradients that fade out are left out: they are the drawing's light and
+    paper washes, and as a fill they lay a see-through veil over the drawing."""
     options = [model_fill, region.colour]
     options += [f"url(#{name})" for name in
-                re.findall(r'<(?:linearGradient|radialGradient|pattern)\b[^>]*\bid="([^"]+)"', svg_text)]
+                re.findall(r'<(?:linearGradient|radialGradient|pattern)\b[^>]*\bid="([^"]+)"', svg_text)
+                if not _see_through(f'<path fill="url(#{name})"/>', svg_text)]
     flat = Counter(re.findall(r'fill="(#[0-9a-fA-F]{3,8})"', svg_text))
     options += [colour for colour, _ in flat.most_common(limit)]
     return [option for option in dict.fromkeys(options) if option and '"' not in option]
@@ -417,10 +444,13 @@ def place_drawing(svg_text, image, window, drawing, tag, focus=None):
     kept = []
     head = re.search(r"<svg\b[^>]*>", drawing).group()
     for shape in shapes:
-        if _not_an_object(head, defs, shape, window):
+        if _not_an_object(head, defs, shape, window, image.size):
             continue
-        inside, _ = _share_inside(image, svg_text, group([shape]), focus)
-        if inside < SHAPE_INSIDE or _share_inside(image, svg_text, group([shape]), window)[1] >= BACKDROP_COVER:
+        if _see_through(shape, defs) and not _small_colour_detail(
+                image, _piece_mask(image, svg_text, group([shape]))):
+            continue
+        inside, _ = share_inside(image, svg_text, group([shape]), focus)
+        if inside < SHAPE_INSIDE or share_inside(image, svg_text, group([shape]), window)[1] >= BACKDROP_COVER:
             continue
         mask = _piece_mask(image, svg_text, group([shape]))
         gain = min(SHAPE_GAIN, SHAPE_PIXEL_GAIN * (mask.mean() if mask is not None else 0.0))
@@ -429,8 +459,12 @@ def place_drawing(svg_text, image, window, drawing, tag, focus=None):
         if fills and fills[-1] in patterns and mask is not None:
             # The model's hatching is pale: try it denser, crossed, or over
             # the image's tone, and keep the plain shape unless one clearly helps.
-            rated = [(overlay.acceptable(group(kept + [text + shape])), kind, text + shape)
-                     for kind, text in shading_options(image, defs, shape, mask, f"{tag}-s{len(kept)}")]
+            rated = []
+            for kind, text in shading_options(image, defs, shape, mask, f"{tag}-s{len(kept)}"):
+                score = overlay.acceptable(group(kept + [text + shape]))
+                # A tone that turns crisp hatching into a smooth grey is refused.
+                if "hatching" in kind or overlay.keeps_texture(mask):
+                    rated.append((score, kind, text + shape))
             choice = choose_shading(rated, trial, gain)
             if choice is not None:
                 trial, best = choice[0], choice[2]
@@ -440,21 +474,19 @@ def place_drawing(svg_text, image, window, drawing, tag, focus=None):
     return group(kept) if kept else None
 
 
-def _not_an_object(head, defs, shape, window=None):
-    """Whether a close-up shape is the close-up's page or light rather than
-    an object: a shape spanning nearly the whole crop (paper, a texture over
-    everything), or a see-through wash. The crop is letterboxed on the
-    close-up's square canvas, so a narrow crop's paper spans only its strip. A wash is declared see-through
-    (opacity below SOLID on it or its groups, or a gradient fading out), is
-    not a hatch pattern, and covers at least WASH_AREA of the canvas, unlike
-    a blush on a cheek. Over the drawing these leave pale or grey patches."""
+def _not_an_object(head, defs, shape, window=None, size=None):
+    """Whether a close-up shape is the close-up's page rather than an object,
+    or was cut off by the crop: a shape spanning nearly the whole crop
+    (paper, a texture over everything), or one running along a side of the
+    crop, whose straight cut edge would show as a seam. The crop is
+    letterboxed on the close-up's square canvas, so a narrow crop's paper
+    spans only its strip."""
     try:
         alpha = np.asarray(render(f"{head}{defs}{shape}</svg>".encode("utf-8"), side=128, background=None))[..., 3]
     except Exception:
         return False
     painted = alpha > VISIBLE
-    ys, xs = np.nonzero(painted)
-    if not len(ys):
+    if not painted.any():
         return False
     side = alpha.shape[0]
     x0, y0, x1, y1 = 0, 0, side, side
@@ -464,17 +496,27 @@ def _not_an_object(head, defs, shape, window=None):
         x0, y0 = round(side * (1 - cw / longest) / 2), round(side * (1 - ch / longest) / 2)
         x1, y1 = side - x0, side - y0
     crop = painted[y0:y1, x0:x1]
+    if window is not None and size is not None and crop.size:
+        # A side that is the image's own border cuts nothing off.
+        inner = [(crop[:, 1], window[0] > 0), (crop[:, -2], window[2] < size[0]),
+                 (crop[1, :], window[1] > 0), (crop[-2, :], window[3] < size[1])]
+        if any(interior and line.mean() > CUT_SHARE for line, interior in inner):
+            return True
     cys, cxs = np.nonzero(crop)
-    if len(cys) and (cxs.max() - cxs.min() + 1) * (cys.max() - cys.min() + 1) >= BACKDROP_COVER * crop.size and \
-            crop.mean() >= BACKDROP_COVER / 2:
-        return True
-    if painted.mean() < WASH_AREA:
-        return False
-    fills = re.findall(r'\bfill="url\(#([^)]+)\)"', shape)
-    if fills and re.search(rf'<pattern\b[^>]*\bid="{re.escape(fills[-1])}"', defs):
+    return bool(len(cys)) and (cxs.max() - cxs.min() + 1) * (cys.max() - cys.min() + 1) >= \
+        BACKDROP_COVER * crop.size and crop.mean() >= BACKDROP_COVER / 2
+
+
+def _see_through(shape, defs):
+    """Whether a close-up shape paints a see-through area: an opacity below
+    SOLID on it or its groups, or a gradient fading out, on a shape that is
+    filled. Over the drawing such shapes leave pale or grey veils. Lines
+    (shapes with fill="none") are strokes, not areas."""
+    fills = re.findall(r'\bfill="([^"]*)"', shape)
+    if fills and fills[-1] == "none":
         return False
     values = re.findall(r'\b(?:fill-)?opacity="([^"]*)"', shape)
-    for name in fills:
+    for name in re.findall(r"url\(#([^)]+)\)", shape):
         paint = re.search(rf'<(\w+)\b[^>]*\bid="{re.escape(name)}".*?(?:</\1>|/>)', defs, re.DOTALL)
         if paint and paint.group(1) in ("linearGradient", "radialGradient"):
             values += re.findall(r'stop-opacity="([^"]*)"', paint.group())
@@ -482,6 +524,16 @@ def _not_an_object(head, defs, shape, window=None):
         return any(float(value) < SOLID for value in values)
     except ValueError:
         return False
+
+
+def _small_colour_detail(image, mask):
+    """Whether `mask` is a small area where the image has colour, such as a
+    blush on a cheek: the one see-through shape a close-up may add."""
+    if mask is None or mask.mean() >= SMALL_DETAIL:
+        return False
+    wanted = np.asarray(image.convert("RGB").resize(mask.shape[::-1], Image.Resampling.LANCZOS), dtype=np.float32)
+    chroma = (wanted.max(axis=2) - wanted.min(axis=2)) / 255.0
+    return float(chroma[mask].mean()) >= COLOURFUL
 
 
 def _piece_mask(image, svg_text, piece):
@@ -572,7 +624,7 @@ def _drawing_parts(drawing):
     return "".join(definitions), shapes
 
 
-def _share_inside(image, svg_text, piece, box):
+def share_inside(image, svg_text, piece, box):
     """Share of what `piece` paints that lies inside `box` (source pixels),
     and share of `box` it paints."""
     head = re.search(r"<svg\b[^>]*>", svg_text)
@@ -656,6 +708,21 @@ def without(svg_text, spans):
     return "".join(parts)
 
 
+def _keeps_texture(drawn, target, mask):
+    """Whether `drawn` keeps the image's texture inside `mask`: its edges
+    reach TEXTURE_KEEP of the image's there, or the image is smooth there.
+
+    Only the inside counts, a few pixels in from the outline, so the
+    contrast at a flat shape's border is not taken for texture; a thin shape
+    such as a line has no inside and always passes."""
+    from scipy import ndimage
+    inside = ndimage.binary_erosion(mask, iterations=TEXTURE_INSET)
+    if inside.sum() < TEXTURE_INSET ** 2 * 4:
+        return True
+    wanted = float(target.edges[inside].mean())
+    return wanted < TEXTURED or float(_edges(drawn)[inside].mean()) >= TEXTURE_KEEP * wanted
+
+
 class Removal:
     """Score a drawing with some of its own shapes taken out.
 
@@ -693,7 +760,12 @@ class Removal:
         error = self.target.error(drawn)
         changed = np.abs(drawn - self.base).max(axis=2) > VISIBLE
         worse = (error > self.base_error + HARM_STEP) & changed
+        self.last = drawn
         return float(error.mean()), float(worse.sum() / max(changed.sum(), 1)), self._coarse_error(drawn)
+
+    def keeps_texture(self, mask):
+        """Whether the drawing last judged keeps the image's texture where `mask` is."""
+        return _keeps_texture(self.last, self.target, mask)
 
 
 def pattern_shapes(svg_text):
@@ -916,16 +988,27 @@ class Overlay:
         except Exception:
             return FAILED, 1.0
         alpha = layer[..., 3:4] / 255.0
-        error = self.target.error(self.base * (1.0 - alpha) + layer[..., :3] * alpha)
+        drawn = self.base * (1.0 - alpha) + layer[..., :3] * alpha
+        self.last = drawn
+        error = self.target.error(drawn)
         painted = alpha[..., 0] > 0.5
+        self.painted = painted
         worse = (error > self.base_error + HARM_STEP) & painted
         return float(error.mean()), float(worse.sum() / max(painted.sum(), 1))
+
+    def keeps_texture(self, mask):
+        """Whether the drawing last judged keeps the image's texture where `mask` is."""
+        return _keeps_texture(self.last, self.target, mask)
 
     def score(self, piece):
         """score() of the drawing with `piece` appended, or FAILED if it does not render."""
         return self.judge(piece)[0]
 
     def acceptable(self, piece):
-        """score() with `piece`, or FAILED when it harms too much of what it paints."""
+        """score() with `piece`, or FAILED when it harms too much of what it
+        paints or turns the image's texture there into a smooth fill: a flat
+        grey over pencil hatching is close in colour but reads as a smear."""
         total, harm = self.judge(piece)
-        return FAILED if harm > HARM_LIMIT else total
+        if harm > HARM_LIMIT or not _keeps_texture(self.last, self.target, self.painted):
+            return FAILED
+        return total

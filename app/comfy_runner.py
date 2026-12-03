@@ -46,6 +46,8 @@ MIN_GAIN = 0.0003
 CLEAR_GAIN = 0.003
 # A repair must also fix this share of what its region gets wrong.
 REGION_SHARE = 0.25
+# Least share of an area with clear edges the drawing misses for a close-up.
+ZOOM_MISSING = 0.03
 # Taking one of the drawing's own shapes out must lower the difference this
 # much: a stray line is small but plainly wrong.
 REMOVE_GAIN = 0.0003
@@ -895,7 +897,9 @@ class _Repair:
                                                     f"usvg-tone{self.tones}"):
                 trial = body[:start] + added + body[start:]
                 score, harm, coarse = judge.judge(complete(trial))
-                if harm <= pick.HARM_LIMIT and coarse < judge.base_coarse:
+                # A tone that turns crisp hatching into a smooth grey is refused.
+                if harm <= pick.HARM_LIMIT and coarse < judge.base_coarse and \
+                        ("hatching" in kind or judge.keeps_texture(mask)):
                     rated.append((score, kind, trial))
             best = pick.choose_shading(rated, current, needed)
             if best is None:
@@ -988,7 +992,13 @@ class _Repair:
                                       for shape_id in pick.defined_shapes(self.body)
                                       if pick.shape_overlap(self.image, self.body, shape_id, region) >= SHAPE_OVERLAP
                                       for fill in pick.fill_options(self.body, None, region)])
-        window = pick.zoom_window(self.image, region) if self.zoom is not None else None
+        # A close-up can only add what the drawing misses. Areas that differ
+        # in tone or texture alone, such as a photo's vignette or a lighter
+        # shadow, are left to the shading step, and lines the drawing has but
+        # the image lacks to the removal step: redrawn, they only gain made-up
+        # texture.
+        window = (pick.zoom_window(self.image, region)
+                  if self.zoom is not None and region.missing >= ZOOM_MISSING else None)
         if window is not None and any(_overlap(window, failed) >= ZOOM_SIMILAR for failed in self.failed_windows):
             window = None  # a close-up of nearly this area already brought nothing
         if window is not None:
@@ -1036,10 +1046,13 @@ class _Repair:
                 if rated and min(rated)[0] <= clear:
                     break
                 traced = self._trace(opening, *pick.canvas_point(self.body, fx, fy))
-                # A path that paints only a sliver of the region traced
-                # something else, such as an outline, not the missing shape.
+                # A path that paints only a sliver of the region, such as an
+                # outline, or mostly outside it traced something else, not
+                # the missing shape.
                 if traced is not None and pick.coverage(
-                        self.image, self.body, f'<path{traced[1]}', region) >= TRACE_COVERAGE:
+                        self.image, self.body, f'<path{traced[1]}', region) >= TRACE_COVERAGE and \
+                        pick.share_inside(self.image, self.body, f'<path{traced[1]}',
+                                           pick.focus_box(self.image, region))[0] >= pick.SHAPE_INSIDE:
                     model_fill, shape = traced
                     rated += self._rated(overlay, [f'{opening}<path fill="{fill}"{shape}\n'
                                                    for fill in pick.fill_options(self.body, model_fill, region)])
