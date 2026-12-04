@@ -48,6 +48,9 @@ SHAPE_GAIN = 0.0002
 # ...or by this much on average over the pixels the shape paints: a small
 # object such as a blush or a button gains little in the whole image.
 SHAPE_PIXEL_GAIN = 0.01
+# A close-up object (a group of its drawing) is taken only when
+# shapes covering at least this share of its painted area pass.
+OBJECT_KEPT = 0.5
 # A shape painting this share of its crop is the close-up's paper or
 # backdrop, not an object: it would cover the drawing with a flat patch.
 BACKDROP_COVER = 0.85
@@ -434,7 +437,7 @@ def place_drawing(svg_text, image, window, drawing, tag, focus=None):
     drawing = re.sub(r'href="#([^"]+)"', rf'href="#{tag}-\1"', drawing)
     opening = f'<g id="{tag}" transform="{placement(svg_text, image, window, view_box(drawing))}">'
     try:
-        defs, shapes = _drawing_parts(drawing)
+        defs, shapes, owners = _drawing_parts(drawing)
     except ElementTree.ParseError:
         return None
 
@@ -445,10 +448,19 @@ def place_drawing(svg_text, image, window, drawing, tag, focus=None):
     overlay = Overlay(image, svg_text)
     current = overlay.score("")
     patterns = set(re.findall(r'<pattern\b[^>]*\bid="([^"]+)"', defs))
-    kept = []
+    kept, kept_owners = [], []
+    # Painted pixels of each object's shapes, and of those kept.
+    object_area, kept_area, cut_objects = Counter(), Counter(), set()
     head = re.search(r"<svg\b[^>]*>", drawing).group()
-    for shape in shapes:
-        if _not_an_object(head, defs, shape, window, image.size):
+    for shape, owner in zip(shapes, owners):
+        area_mask = _piece_mask(image, svg_text, group([shape]))
+        area = int(area_mask.sum()) if area_mask is not None else 0
+        refused = _not_an_object(head, defs, shape, window, image.size)
+        if refused != "backdrop":
+            object_area[owner] += area
+        if refused == "cut":
+            cut_objects.add(owner)
+        if refused:
             continue
         if _see_through(shape, defs) and not _small_colour_detail(
                 image, _piece_mask(image, svg_text, group([shape]))):
@@ -474,24 +486,33 @@ def place_drawing(svg_text, image, window, drawing, tag, focus=None):
                 trial, best = choice[0], choice[2]
         if gain > 0 and trial < current - gain:
             kept.append(best)
+            kept_owners.append(owner)
+            kept_area[owner] += area
             current = trial
+    # An object is taken whole or not at all. One cut off by the crop runs
+    # on past the close-up, so what passed of it is a partial copy; and
+    # pieces left from an object most of which was refused read as
+    # fragments, such as a cloud's hatching without its outline.
+    kept = [shape for shape, owner in zip(kept, kept_owners)
+            if owner not in cut_objects and kept_area[owner] >= OBJECT_KEPT * object_area[owner]]
     return group(kept) if kept else None
 
 
 def _not_an_object(head, defs, shape, window=None, size=None):
-    """Whether a close-up shape is the close-up's page rather than an object,
-    or was cut off by the crop: a shape spanning nearly the whole crop
-    (paper, a texture over everything), or one running along a side of the
-    crop, whose straight cut edge would show as a seam. The crop is
-    letterboxed on the close-up's square canvas, so a narrow crop's paper
-    spans only its strip."""
+    """Why a close-up shape is not taken, or None.
+
+    "backdrop": it spans nearly the whole crop, the close-up's paper or a
+    texture over everything rather than an object. "cut": it runs along a
+    side of the crop, so it was cut off there and its straight edge would
+    show as a seam. The crop is letterboxed on the close-up's square
+    canvas, so a narrow crop's paper spans only its strip."""
     try:
         alpha = np.asarray(render(f"{head}{defs}{shape}</svg>".encode("utf-8"), side=128, background=None))[..., 3]
     except Exception:
-        return False
+        return None
     painted = alpha > VISIBLE
     if not painted.any():
-        return False
+        return None
     side = alpha.shape[0]
     x0, y0, x1, y1 = 0, 0, side, side
     if window is not None:
@@ -505,10 +526,12 @@ def _not_an_object(head, defs, shape, window=None, size=None):
         inner = [(crop[:, 1], window[0] > 0), (crop[:, -2], window[2] < size[0]),
                  (crop[1, :], window[1] > 0), (crop[-2, :], window[3] < size[1])]
         if any(interior and line.mean() > CUT_SHARE for line, interior in inner):
-            return True
+            return "cut"
     cys, cxs = np.nonzero(crop)
-    return bool(len(cys)) and (cxs.max() - cxs.min() + 1) * (cys.max() - cys.min() + 1) >= \
-        BACKDROP_COVER * crop.size and crop.mean() >= BACKDROP_COVER / 2
+    if len(cys) and (cxs.max() - cxs.min() + 1) * (cys.max() - cys.min() + 1) >= \
+            BACKDROP_COVER * crop.size and crop.mean() >= BACKDROP_COVER / 2:
+        return "backdrop"
+    return None
 
 
 def _see_through(shape, defs):
@@ -599,33 +622,36 @@ def placement(svg_text, image, window, view=(0.0, 0.0, 1024.0, 1024.0)):
 
 
 def _drawing_parts(drawing):
-    """The drawing's definitions, and each drawn shape wrapped in copies of
-    its groups' attributes, so it paints the same on its own."""
+    """The drawing's definitions, each drawn shape wrapped in copies of its
+    groups' attributes, so it paints the same on its own, and for each shape
+    the object it belongs to: the path of indices to its parent group (a
+    shape at the top level is an object of its own)."""
     from xml.sax.saxutils import quoteattr
 
     ElementTree.register_namespace("", _SVG_NS)
     ElementTree.register_namespace("xlink", "http://www.w3.org/1999/xlink")
     root = ElementTree.fromstring(drawing)
-    definitions, shapes = [], []
+    definitions, shapes, owners = [], [], []
 
     def text(node):
         return re.sub(r'\s+xmlns(?::\w+)?="[^"]*"', "", ElementTree.tostring(node, encoding="unicode"))
 
-    def walk(node, chain):
-        for child in node:
+    def walk(node, chain, path):
+        for index, child in enumerate(node):
             tag = child.tag.rsplit("}", 1)[-1]
             if tag in _CONTAINERS:
                 attributes = " ".join(f"{key.rsplit('}', 1)[-1]}={quoteattr(value)}"
                                       for key, value in child.attrib.items() if key != "id")
-                walk(child, chain + [f"<g {attributes}>" if attributes else "<g>"])
+                walk(child, chain + [f"<g {attributes}>" if attributes else "<g>"], path + (index,))
             elif tag in _LEAVES:
                 shapes.append("".join(chain) + text(child) + "</g>" * len(chain))
+                owners.append(path if path else (index,))
             else:
                 # <defs>, gradients, clip paths, styles: kept whole for references.
                 definitions.append(text(child))
 
-    walk(root, [])
-    return "".join(definitions), shapes
+    walk(root, [], ())
+    return "".join(definitions), shapes, owners
 
 
 def share_inside(image, svg_text, piece, box):

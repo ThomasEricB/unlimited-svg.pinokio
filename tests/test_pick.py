@@ -320,6 +320,19 @@ class ShapeSelectionTests(unittest.TestCase):
         self.assertLess(overlay.score(f"<g>{square}{ghost}</g>"), overlay.score(""))  # still closer overall
         self.assertEqual(overlay.acceptable(f"<g>{square}{ghost}</g>"), pick.FAILED)
 
+    def test_an_object_whose_outline_is_refused_leaves_no_fragments(self):
+        image = two_squares_image()
+        body = f"{HEAD}{RED_SQUARE}\n"
+        window = (262, 150, 512, 400)
+        # One object: its outline runs along the crop's left side, inside
+        # the image, so it is cut off; its fill alone would match the image.
+        cloud = ('<g><rect x="0" y="100" width="900" height="800" fill="none" stroke="#000" stroke-width="40"/>'
+                 '<rect x="205" y="205" width="614" height="614" fill="#00f"/></g>')
+        self.assertIsNone(pick.place_drawing(body, image, window, f"{HEAD}{cloud}</svg>", "z0"))
+        # The same fill as an object of its own is taken.
+        alone = '<rect x="205" y="205" width="614" height="614" fill="#00f"/>'
+        self.assertIsNotNone(pick.place_drawing(body, image, window, f"{HEAD}{alone}</svg>", "z0"))
+
     def test_nothing_is_placed_when_no_shape_helps(self):
         image = two_squares_image()
         body = f'{HEAD}{RED_SQUARE}<rect {BLUE_SQUARE} fill="#00f"/>\n'
