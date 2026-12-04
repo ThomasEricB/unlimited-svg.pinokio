@@ -462,8 +462,9 @@ class RemovalTests(unittest.TestCase):
         stray = '  <path d="M800 200V800" stroke="#000" stroke-width="8"/>\n'
         body = f"{HEAD}{near}{stray}"
         result = comfy_runner._Repair(FakeSession([None] * 40), image, body, None).run()
-        self.assertIn(near, result)
-        self.assertNotIn(stray, result)
+        # The near line stays (its width may be fitted); the stray one goes.
+        self.assertIn('<path d="M320 200V800"', result)
+        self.assertNotIn('<path d="M800 200V800"', result)
 
     def test_the_drawings_own_pale_hatching_gets_the_images_tone(self):
         image = Image.new("RGB", (512, 512), "white")

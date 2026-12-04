@@ -763,7 +763,7 @@ class _Repair:
         started = monotonic()
         self.svg, self.score = self._render(self.body)
         first = self.score
-        kept, removed, retoned, zooms, rounds = 0, 0, 0, 0, 0
+        kept, removed, retoned, polished, zooms, rounds = 0, 0, 0, 0, 0, 0
         # Coarse to fine: at each detail level, rounds over all wrong areas
         # continue while a round still improves the drawing; then the next
         # level looks for subtler differences and smaller areas. Every kept
@@ -780,7 +780,8 @@ class _Repair:
                     # wrong layer look half right and keep it. Both come
                     # before additions, so what is added next lands on the page.
                     self.changed = False
-                    for step, name in ((self._remove, "removal"), (self._retone, "shading")):
+                    for step, name in ((self._remove, "removal"), (self._retone, "shading"),
+                                       (self._polish, "colour and position")):
                         try:
                             done = step(pick)
                         except Exception:
@@ -790,8 +791,10 @@ class _Repair:
                             return self.body
                         if step == self._retone:
                             retoned += done
-                        else:
+                        elif step == self._remove:
                             removed += done
+                        else:
+                            polished += done
                         progress = progress or done > 0
                 while not self._finishing():
                     regions = [region for region in pick.problem_regions(
@@ -821,8 +824,8 @@ class _Repair:
                     progress = True
                     self.changed = True
         if first is not None:
-            print(f"Repaired {kept} region(s), removed {removed} shape(s) and shaded {retoned} "
-                  f"in {rounds} round(s), "
+            print(f"Repaired {kept} region(s), removed {removed} shape(s), shaded {retoned} and "
+                  f"fitted {polished} in {rounds} round(s), "
                   f"{monotonic() - started:.1f}s: "
                   f"difference {first:.3f} -> {self.score:.3f}.", flush=True)
         return self.body
@@ -932,6 +935,64 @@ class _Repair:
             judge = pick.Removal(self.image, complete(body))
         if not count:
             return 0
+        self.body = body
+        self.svg, self.score = self._render(self.body)
+        self.changed = True
+        if self.on_text is not None and self.on_rewind is not None:
+            self.on_rewind(first)
+            self.on_text(self.body[first:])
+        return count
+
+    def _polish(self, pick):
+        """Fit the colours of the drawing's shapes and the positions of its
+        groups to the image (see polish.py); the number of changes kept."""
+        import polish
+
+        def complete(text):
+            return text + ("" if text.endswith("\n") else "\n") + "</svg>"
+
+        self._status("Fitting the drawing's colours and positions to your image.")
+        body = self.body
+        judge = pick.Removal(self.image, complete(body))
+        current = float(judge.base_error.mean())
+        changes = []
+        colours = polish.colour_edits(self.image, body)
+        if colours:
+            trial = polish.apply(body, colours)
+            score, harm, coarse = judge.judge(complete(trial))
+            if harm <= pick.HARM_LIMIT and score < current - REMOVE_GAIN and coarse <= judge.base_coarse:
+                print(f"  fitted {len(colours)} colour(s): difference {current:.3f} -> {score:.3f}", flush=True)
+                changes += colours
+                body, current = trial, score
+                judge = pick.Removal(self.image, complete(body))
+        if self._finishing():
+            return 0
+        best = None
+        for factor in polish.STROKE_FACTORS:
+            weights = polish.stroke_weight_edits(body, factor)
+            if not weights:
+                break
+            score, harm, _ = judge.judge(complete(polish.apply(body, weights)))
+            if harm <= pick.HARM_LIMIT and score < current - REMOVE_GAIN and (best is None or score < best[0]):
+                best = (score, factor, weights)
+        if best is not None:
+            score, factor, weights = best
+            print(f"  stroke widths x{factor:g}: difference {current:.3f} -> {score:.3f}", flush=True)
+            changes += weights
+            body, current = polish.apply(body, weights), score
+            judge = pick.Removal(self.image, complete(body))
+        if self._finishing():
+            return 0
+        moves = polish.group_moves(self.image, body, judge, REMOVE_GAIN)
+        if moves:
+            trial = polish.apply(body, moves)
+            score, _, _ = judge.judge(complete(trial))
+            print(f"  moved {len(moves)} group(s): difference {current:.3f} -> {score:.3f}", flush=True)
+            body = trial
+        count = len(changes) + len(moves)
+        if not count:
+            return 0
+        first = next((i for i, (a, b) in enumerate(zip(self.body, body)) if a != b), len(self.body))
         self.body = body
         self.svg, self.score = self._render(self.body)
         self.changed = True
