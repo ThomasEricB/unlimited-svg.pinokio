@@ -52,6 +52,13 @@ class RepairTests(unittest.TestCase):
         self.assertIn("<rect", result)
         self.assertIn("<circle", result)
 
+    def test_a_repair_that_leaves_nothing_drawn_fails(self):
+        # An unclosed <defs> swallows the drawing; balancing the tags would
+        # return a blank SVG.
+        with self.assertRaises(convert.ConversionError):
+            convert.extract_svg(f'<svg {NS} viewBox="0 0 10 10"><defs><rect width="1" height="1"/>'
+                                '<path d="M0 0" fill="#f00" fill="#0f0"/></svg>')
+
     def test_a_dangling_paint_reference_finds_its_gradient(self):
         result = self.svg('<defs><linearGradient id="skinGradient"/><linearGradient id="hair"/></defs>'
                           '<rect fill="url(#skinGrad)"/><rect fill="url(#hairShine)"/><rect fill="url(#zz)"/>')

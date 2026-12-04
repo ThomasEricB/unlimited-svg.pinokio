@@ -181,6 +181,27 @@ def _repair_xml(svg):
     return None
 
 
+_NOT_DRAWN = {"defs", "clipPath", "mask", "pattern", "marker", "symbol", "linearGradient", "radialGradient",
+              "filter", "style", "title", "desc", "metadata"}
+_DRAWN = {"path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "use", "image"}
+
+
+def _draws_something(svg):
+    """Whether a repaired SVG still draws anything: a closing tag the model
+    left out can pull the whole drawing into <defs>, which renders blank
+    (the check follows kiyohken2000/unlimited-svg-poc)."""
+    def walk(node):
+        for child in node:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag in _NOT_DRAWN:
+                continue
+            if tag in _DRAWN or walk(child):
+                return True
+        return False
+
+    return walk(ElementTree.fromstring(svg))
+
+
 def _fix_references(svg):
     """Point `url(#x)` and `href="#x"` at an existing id when exactly one id
     shares the prefix, such as #skinGrad for #skinGradient: a renderer paints
@@ -213,7 +234,7 @@ def extract_svg(text):
         ElementTree.fromstring(svg)
     except ElementTree.ParseError as exc:
         svg = _repair_xml(svg)
-        if svg is None:
+        if svg is None or not _draws_something(svg):
             raise ConversionError("The model returned invalid SVG. Try a simpler image.") from exc
     svg = _fix_references(svg)
     root = ElementTree.fromstring(svg)
