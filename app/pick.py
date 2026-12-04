@@ -88,6 +88,10 @@ GHOST_SHARE = 0.3
 # are softened (pixels) before comparing.
 EDGE_WEIGHT = 0.5
 EDGE_SOFT = 1.0
+# Weight of line distance in score(), and the distance (score pixels) from
+# which a line counts as wholly missing or invented.
+LINE_WEIGHT = 0.5
+LINE_CAP = 8.0
 # A repair may make at most HARM_LIMIT of the pixels it paints worse by more
 # than HARM_STEP.
 HARM_STEP = 0.1
@@ -135,12 +139,35 @@ class _Target:
         wanted = image.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
         self.colour = np.asarray(wanted.filter(_BLUR), dtype=np.float32)
         self.edges = _edges(np.asarray(wanted, dtype=np.float32))
+        self.lines = self.edges > STRONG_EDGE
+        self.to_line = _line_distance(self.lines)
 
     def error(self, drawn):
-        """Per-pixel error of a drawn RGB array (0-255 floats)."""
+        """Per-pixel error of a drawn RGB array (0-255 floats).
+
+        Blurred colour, the edge maps' difference, and line distance: a
+        clear line the drawing has costs its distance to the image's
+        nearest clear line, and a clear line of the image costs its
+        distance to the drawing's nearest one, both capped at LINE_CAP
+        pixels. A line drawn in place is free, one a few pixels off costs
+        a little, a stray or ghost line and a missing one cost the most;
+        the edge maps alone stop telling a near miss from a far one after
+        a pixel or two."""
         picture = Image.fromarray(drawn.round().astype(np.uint8))
         colour = np.abs(np.asarray(picture.filter(_BLUR), dtype=np.float32) - self.colour).mean(axis=2) / 255.0
-        return colour + EDGE_WEIGHT * np.abs(_edges(drawn) - self.edges)
+        edges = _edges(drawn)
+        drawn_lines = edges > STRONG_EDGE
+        line = drawn_lines * self.to_line + self.lines * _line_distance(drawn_lines)
+        return colour + EDGE_WEIGHT * np.abs(edges - self.edges) + LINE_WEIGHT * line
+
+
+def _line_distance(lines):
+    """Distance from each pixel to the nearest pixel of `lines`, capped at
+    LINE_CAP and scaled to 0-1; 1 everywhere when there are no lines."""
+    if not lines.any():
+        return np.ones(lines.shape, np.float32)
+    from scipy import ndimage
+    return np.minimum(ndimage.distance_transform_edt(~lines), LINE_CAP).astype(np.float32) / LINE_CAP
 
 
 def _edges(rgb):

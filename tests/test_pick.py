@@ -131,6 +131,25 @@ class ZoomTests(unittest.TestCase):
         self.assertLess(pick.score(image, (body + piece + "</svg>").encode()), 0.01)
 
 
+class LineDistanceTests(unittest.TestCase):
+    def test_a_near_line_beats_a_far_one_and_both_beat_none(self):
+        image = Image.new("RGB", (512, 512), "white")
+        ImageDraw.Draw(image).line((150, 100, 150, 400), fill="black", width=4)
+
+        def line_at(x):
+            return f'{HEAD}<path d="M{x} 200V800" stroke="#000" stroke-width="8"/></svg>'.encode()
+
+        # Offsets of 0, 6, 20 and 40 px.
+        exact, near, far, farther = (pick.score(image, line_at(x)) for x in (300, 312, 340, 380))
+        none = pick.score(image, f"{HEAD}</svg>".encode())
+        self.assertLess(exact, near)
+        # A line a few pixels off is clearly better than none, and the
+        # further off, the worse; blurred colour and edge maps alone barely
+        # tell either apart.
+        self.assertLess(near, 0.75 * none)
+        self.assertLess(far, farther - 0.002)
+
+
 class FillTests(unittest.TestCase):
     def test_a_fading_gradient_is_not_offered_as_a_fill(self):
         svg = (f'{HEAD}<defs><linearGradient id="light"><stop stop-color="#fff" stop-opacity=".5"/>'
