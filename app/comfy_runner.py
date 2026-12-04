@@ -291,8 +291,15 @@ class ComfyRunner:
         return result
 
     def _zoom(self, crop, negative=None, finish=None, on_text=None, on_rewind=None):
-        """Draw a crop of the source on its own canvas, without repairs; the SVG text or None."""
+        """Draw a crop of the source on its own canvas, without repairs; the SVG text or None.
+
+        A small crop is upscaled first, as a small image is: otherwise the
+        model sees a 180 px crop as a 2048 px blur. Upscaling keeps the
+        aspect ratio, so the drawing still lands on the crop's window."""
         from convert import ConversionError, extract_svg
+        crop = self._upscaled(crop)
+        if negative is not None:
+            negative = self._upscaled(negative)
         try:
             text = self.generate(crop, on_text, on_rewind, max_tokens=ZOOM_TOKENS, repair=False,
                                  negative=negative, finish=finish)
