@@ -290,7 +290,15 @@ class Converter:
 
     def generate(self, image, on_text=None, on_rewind=None, on_status=None, finish=None):
         """Return the SVG bytes. on_rewind(length) takes back streamed text after length
-        characters; on_status gets repair progress, and setting `finish` ends the repair early."""
+        characters; on_status gets repair progress, and setting `finish` ends the repair early.
+
+        Clip paths are applied to the shapes' geometry where possible, so
+        viewers without clip-path support (Qt's, in KDE) show the same
+        drawing as browsers."""
+        import flatten
+        return flatten.flatten(self._drawing(image, on_text, on_rewind, on_status, finish))
+
+    def _drawing(self, image, on_text, on_rewind, on_status, finish):
         if self.kind == "comfy":
             if self.model is None:
                 from comfy_runner import ComfyRunner

@@ -117,6 +117,9 @@ def select_backend():
                        "requires glibc 2.38+ and driver 580.65.06+. Existing installations can still use Start.")
 
 
+PATHOPS = "skia-pathops==0.9.2"
+
+
 def install(*packages):
     subprocess.run(["uv", "pip", "install", "--python", sys.executable, "--only-binary", ":all:", *packages], check=True)
 
@@ -229,6 +232,9 @@ def setup():
         raise RuntimeError("The installer requires Python 3.12 in the Pinokio environment.")
     kind, sm, driver = select_backend()
     target = MODELS / kind
+    # Applies clip paths to the exported SVG's shapes, for viewers without
+    # clip-path support; the ComfyUI environment gets it with its own install.
+    install(PATHOPS)
     if kind == "mlx":
         install("mlx-vlm==0.8.1", "mlx==0.32.5", "transformers==5.24.1")
         download("dennny123/Unlimited-SVG-mlx-8bit", MLX_REV, target)

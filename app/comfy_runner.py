@@ -16,6 +16,8 @@ WEIGHTS = "078498ddb3bc8b06fe9df37be9a9ef6d85e08411"
 CHECKPOINT = "text_encoders/unlimited_svg_bf16.safetensors"
 # Renders the drawing so repairs can be compared with the source image.
 RESVG = "resvg-py==0.5.0"
+# Applies clip paths to the exported SVG's shapes (see flatten.py).
+PATHOPS = "skia-pathops==0.9.2"
 # Restoration upscaler for small sources (Real-ESRGAN anime 6B, BSD-3-Clause),
 # loaded with spandrel from ComfyUI's requirements.
 UPSCALER = "upscale/RealESRGAN_x4plus_anime_6B.pth"
@@ -142,7 +144,8 @@ def prepare(directory, sm, driver):
     print(f"Installing ComfyUI with prebuilt PyTorch {wheel} for sm_{sm}.", flush=True)
     install = ["uv", "pip", "install", "--python", str(python), "--only-binary", ":all:"]
     torch_pins = [f"torch=={torch_version}+{wheel}", f"torchvision=={vision_version}+{wheel}"]
-    subprocess.run([*install, "--torch-backend", wheel, *torch_pins, RESVG, "-r", str(core / "requirements.txt")], check=True)
+    subprocess.run([*install, "--torch-backend", wheel, *torch_pins, RESVG, PATHOPS, "-r", str(core / "requirements.txt")],
+                   check=True)
     download("nynxz/Unlimited-SVG", WEIGHTS, directory, CHECKPOINT)
     fetch(UPSCALER_URL, directory / UPSCALER, UPSCALER_SHA256)
     subprocess.run([str(python), __file__, str(directory), str(sm)], check=True)
