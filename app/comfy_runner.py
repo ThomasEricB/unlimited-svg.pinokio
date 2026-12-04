@@ -703,11 +703,18 @@ class _Repair:
         self.tones = 0
 
     def _render(self, text):
+        """The drawing's SVG and score, or (None, FAILED) if it is not valid
+        XML as written. extract_svg would repair small XML mistakes, but the
+        repair keeps building on the text itself, so a candidate must parse
+        without repair."""
         import pick
+        from xml.etree import ElementTree
         from convert import ConversionError, extract_svg
+        complete = text + ("" if text.endswith("\n") else "\n") + "</svg>"
         try:
-            svg = extract_svg(text + ("" if text.endswith("\n") else "\n") + "</svg>")
-        except ConversionError:
+            ElementTree.fromstring(complete)
+            svg = extract_svg(complete)
+        except (ConversionError, ElementTree.ParseError):
             return None, pick.FAILED
         return svg, pick.score(self.image, svg)
 

@@ -555,6 +555,12 @@ class RepairTests(unittest.TestCase):
         missing = pick.problem_regions(two_squares_image(), (f"{HEAD}{RED_SQUARE}</svg>").encode())[0]
         self.assertGreater(missing.missing, 0.05)
 
+    def test_a_candidate_that_needs_xml_repair_is_refused(self):
+        body = f"{HEAD}{RED_SQUARE}\n"
+        repair = comfy_runner._Repair(FakeSession([]), two_squares_image(), body, None)
+        self.assertIsNone(repair._render(body + f'<rect {BLUE_SQUARE} fill="#00f" fill="#00f"/>\n')[0])
+        self.assertIsNotNone(repair._render(body + f'<rect {BLUE_SQUARE} fill="#00f"/>\n')[0])
+
     def test_model_traces_a_missing_shape_from_its_corner(self):
         body = f"{HEAD}{RED_SQUARE}\n"
         answers = ['#00f"', 'H924V700H624Z"/>'] + [None] * 40
