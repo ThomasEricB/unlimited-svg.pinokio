@@ -711,6 +711,9 @@ class _Repair:
         self.changed = True
         # Tone gradients added so far, for unique ids.
         self.tones = 0
+        # In a line drawing, traced repairs are strokes in the ink's style.
+        import pick
+        self.line = pick.line_style(image)
 
     def _render(self, text):
         """The drawing's SVG and score, or (None, FAILED) if it is not valid
@@ -1071,8 +1074,17 @@ class _Repair:
                         pick.share_inside(self.image, self.body, f'<path{traced[1]}',
                                            pick.focus_box(self.image, region))[0] >= pick.SHAPE_INSIDE:
                     model_fill, shape = traced
-                    rated += self._rated(overlay, [f'{opening}<path fill="{fill}"{shape}\n'
-                                                   for fill in pick.fill_options(self.body, model_fill, region)])
+                    if self.line is not None:
+                        # A missing part of a line drawing is a missing line.
+                        width = self.line.width * pick.view_box(self.body)[2]
+                        rated += self._rated(overlay, [
+                            f'{opening}<path fill="none" stroke="{colour}" stroke-width="{width * factor:.1f}" '
+                            f'stroke-linecap="round" stroke-linejoin="round"{shape}\n'
+                            for colour in dict.fromkeys((self.line.colour, region.colour))
+                            for factor in (1.0, 0.6)])
+                    else:
+                        rated += self._rated(overlay, [f'{opening}<path fill="{fill}"{shape}\n'
+                                                       for fill in pick.fill_options(self.body, model_fill, region)])
         if not rated:
             return None
         score, piece = min(rated, key=lambda item: item[0])

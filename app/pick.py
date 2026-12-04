@@ -88,6 +88,12 @@ GHOST_SHARE = 0.3
 # are softened (pixels) before comparing.
 EDGE_WEIGHT = 0.5
 EDGE_SOFT = 1.0
+# A line drawing: pixels darker than the paper by INK_CONTRAST (0-255) are
+# ink, they cover less than LINE_ART_INK of the image, and at least
+# LINE_ART_THIN of them are within a pixel of the ink's edge.
+INK_CONTRAST = 60
+LINE_ART_INK = 0.4
+LINE_ART_THIN = 0.6
 # Weight of line distance in score(), and the distance (score pixels) from
 # which a line counts as wholly missing or invented.
 LINE_WEIGHT = 0.5
@@ -340,6 +346,42 @@ def _left(ys, xs):
 def _right(ys, xs):
     x = xs.max()
     return ys[xs == x].min(), x
+
+
+@dataclass
+class LineStyle:
+    """How a line drawing's ink looks: its colour and its typical stroke
+    width as a share of the image's longer side."""
+    colour: str
+    width: float
+
+
+def line_style(image, side=512):
+    """A LineStyle when the image is a line drawing (ink covers less than
+    LINE_ART_INK of it and is mostly thin strokes), otherwise None.
+
+    In a line drawing a missing part is a missing line: repairs then draw
+    strokes in the ink's colour and width, not filled shapes, which on a
+    pencil sketch read as blobs."""
+    from scipy import ndimage
+    picture = image.convert("RGB")
+    picture.thumbnail((side, side))
+    rgb = np.asarray(picture, dtype=np.float32)
+    lightness = rgb.mean(axis=2)
+    paper = np.percentile(lightness, 90)
+    ink = lightness < paper - INK_CONTRAST
+    if not ink.any() or ink.mean() >= LINE_ART_INK:
+        return None
+    solid = ndimage.binary_erosion(ink, iterations=1)
+    if 1 - solid.sum() / ink.sum() < LINE_ART_THIN:
+        return None
+    distance = ndimage.distance_transform_edt(ink)
+    ridge = ink & (distance >= ndimage.maximum_filter(distance, 3))
+    width = 2 * float(np.median(distance[ridge])) / max(picture.size)
+    # The darker half of the ink: the rest is the soft edge of strokes.
+    core = ink & (lightness <= np.median(lightness[ink]))
+    colour = "#%02x%02x%02x" % tuple(int(round(c)) for c in np.median(rgb[core], axis=0))
+    return LineStyle(colour, width)
 
 
 def view_box(svg_text):

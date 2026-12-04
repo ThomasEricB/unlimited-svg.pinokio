@@ -150,6 +150,21 @@ class LineDistanceTests(unittest.TestCase):
         self.assertLess(far, farther - 0.002)
 
 
+class LineArtTests(unittest.TestCase):
+    def test_a_sketch_is_line_art_and_a_logo_is_not(self):
+        sketch = Image.new("RGB", (500, 400), "white")
+        draw = ImageDraw.Draw(sketch)
+        for i in range(10):
+            draw.line((30 + i * 45, 40, 90 + i * 35, 360), fill="#333333", width=3)
+        style = pick.line_style(sketch)
+        self.assertIsNotNone(style)
+        self.assertTrue(style.colour.startswith("#3"), style.colour)
+        self.assertAlmostEqual(style.width * 500, 3, delta=1.5)
+        logo = Image.new("RGB", (500, 400), "white")
+        ImageDraw.Draw(logo).ellipse((100, 60, 400, 340), fill="#d02020")
+        self.assertIsNone(pick.line_style(logo))
+
+
 class FillTests(unittest.TestCase):
     def test_a_fading_gradient_is_not_offered_as_a_fill(self):
         svg = (f'{HEAD}<defs><linearGradient id="light"><stop stop-color="#fff" stop-opacity=".5"/>'
