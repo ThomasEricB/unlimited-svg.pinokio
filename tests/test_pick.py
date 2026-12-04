@@ -271,6 +271,8 @@ class ShapeSelectionTests(unittest.TestCase):
         # canvas, and the band runs on past 922.
         self.assertIsNone(pick.place_drawing(body, image, (262, 150, 462, 400), crop_svg, "z0"))
         # Where the crop ends at the image's own border, nothing continues.
+        # (250 px crop: 1024 units for 250 px, so the band starts at 205.)
+        crop_svg = f'{HEAD}<rect x="205" y="205" width="819" height="614" fill="#00f"/></svg>'
         self.assertIsNotNone(pick.place_drawing(body, image, (262, 150, 512, 400), crop_svg, "z0"))
 
     def test_a_smooth_tone_over_hatching_does_not_keep_its_texture(self):
@@ -306,6 +308,17 @@ class ShapeSelectionTests(unittest.TestCase):
         body = f'{HEAD}<rect width="1024" height="1024" fill="#999"/>\n'
         crop_svg = f'{HEAD}<circle cx="496" cy="120" r="80" fill="#000" opacity=".6"/></svg>'
         self.assertIsNone(pick.place_drawing(body, image, (262, 150, 512, 400), crop_svg, "z0"))
+
+    def test_a_ghost_outline_beside_the_images_edge_is_refused(self):
+        image = Image.new("RGB", (512, 512), "#dddddd")
+        ImageDraw.Draw(image).rectangle((150, 150, 350, 350), fill="#555555")
+        overlay = pick.Overlay(image, f'{HEAD}<rect width="1024" height="1024" fill="#ddd"/>\n')
+        square = '<rect x="300" y="300" width="400" height="400" fill="#555"/>'
+        # The same square with an outline drawn 10 px outside it.
+        ghost = '<rect x="280" y="280" width="440" height="440" fill="none" stroke="#000" stroke-width="5"/>'
+        self.assertNotEqual(overlay.acceptable(square), pick.FAILED)
+        self.assertLess(overlay.score(f"<g>{square}{ghost}</g>"), overlay.score(""))  # still closer overall
+        self.assertEqual(overlay.acceptable(f"<g>{square}{ghost}</g>"), pick.FAILED)
 
     def test_nothing_is_placed_when_no_shape_helps(self):
         image = two_squares_image()

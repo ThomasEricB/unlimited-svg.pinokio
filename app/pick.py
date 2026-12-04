@@ -77,6 +77,10 @@ TEXTURE_KEEP = 0.6
 TEXTURED = 0.05
 # Pixels in from a shape's outline where its texture is measured.
 TEXTURE_INSET = 3
+# A shape adding at least GHOST_LEAST edge pixels ghosts when more than
+# GHOST_SHARE of them have no edge in the image nearby.
+GHOST_LEAST = 12
+GHOST_SHARE = 0.3
 # Weight of the edge-map difference in score(), and how much the edge maps
 # are softened (pixels) before comparing.
 EDGE_WEIGHT = 0.5
@@ -973,6 +977,9 @@ class Overlay:
         self.base = np.asarray(render((svg_text + "</svg>").encode("utf-8")).crop(box), dtype=np.float32)
         self.target = _Target(image, self.w, self.h)
         self.base_error = self.target.error(self.base)
+        from scipy import ndimage
+        self.base_lines = _edges(self.base) > STRONG_EDGE
+        self.image_lines = ndimage.binary_dilation(self.target.edges > STRONG_EDGE, iterations=EDGE_NEAR)
 
     def judge(self, piece):
         """score() of the drawing with `piece` appended, and the share of the
@@ -1006,9 +1013,15 @@ class Overlay:
 
     def acceptable(self, piece):
         """score() with `piece`, or FAILED when it harms too much of what it
-        paints or turns the image's texture there into a smooth fill: a flat
-        grey over pencil hatching is close in colour but reads as a smear."""
+        paints, turns the image's texture there into a smooth fill (a flat
+        grey over pencil hatching is close in colour but reads as a smear),
+        or ghosts: most of the lines it adds have no line in the image near
+        them, as when a close-up draws an outline a little off the drawing's
+        own or an object at another size."""
         total, harm = self.judge(piece)
         if harm > HARM_LIMIT or not _keeps_texture(self.last, self.target, self.painted):
+            return FAILED
+        added = (_edges(self.last) > STRONG_EDGE) & ~self.base_lines
+        if added.sum() >= GHOST_LEAST and (added & ~self.image_lines).sum() > GHOST_SHARE * added.sum():
             return FAILED
         return total
