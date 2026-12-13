@@ -1,11 +1,8 @@
 """Local image preparation and image-to-SVG inference."""
 import re
 import sys
-from contextlib import closing
 from functools import partial
 from io import BytesIO
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 from xml.etree import ElementTree
 
@@ -289,6 +286,14 @@ class Converter:
         self.processor = None
 
     @property
+    def variant(self):
+        """The MLX weights' precision, bf16 or 8bit; None on other backends."""
+        if self.kind != "mlx":
+            return None
+        from setup_backend import mlx_weights
+        return mlx_weights(self.directory)[1]
+
+    @property
     def max_candidates(self):
         """How many drawings a conversion may choose from on this backend."""
         if self.kind == "comfy":
@@ -323,59 +328,46 @@ class Converter:
                 self.model = GGUFRunner(self.directory)
             return extract_svg(self.model.generate(image, on_text))
 
+        if self.kind == "mlx":
+            if self.model is None:
+                from mlx_runner import MLXRunner
+                from setup_backend import mlx_weights
+                load_started = monotonic()
+                folder, precision = mlx_weights(self.directory)
+                self.model = MLXRunner(folder)
+                print(f"Loaded the {precision} MLX weights in {monotonic() - load_started:.1f}s.", flush=True)
+            started = monotonic()
+            raw = self.model.generate(image, on_text)
+            print(f"MLX drew the SVG in {monotonic() - started:.1f}s.", flush=True)
+            return extract_svg(raw)
+
         if self.model is None:
             sys.path.insert(0, str(self.directory))
-            if self.kind == "mlx":
-                from mlx_vlm import load
-                import sam_chunked_attention
-                sam_chunked_attention.apply()
-                self.model, self.processor = load(str(self.directory))
+            from torch.cuda import get_device_name
+            from transformers import AutoTokenizer
+            from experiment import chunk_vision_attention
+            load_started = monotonic()
+            print(f"Loading {self.kind.upper()} on {get_device_name()}.", flush=True)
+            tokenizer = AutoTokenizer.from_pretrained(self.directory, trust_remote_code=True)
+            if self.kind == "fp16":
+                from fp16 import load_fp16
+                model = load_fp16(self.directory)
             else:
-                from torch.cuda import get_device_name
-                from transformers import AutoTokenizer
-                from experiment import chunk_vision_attention
-                load_started = monotonic()
-                print(f"Loading {self.kind.upper()} on {get_device_name()}.", flush=True)
-                tokenizer = AutoTokenizer.from_pretrained(self.directory, trust_remote_code=True)
-                if self.kind == "fp16":
-                    from fp16 import load_fp16
-                    model = load_fp16(self.directory)
-                else:
-                    from experiment import load_model
-                    model, _ = load_model("fp8", self.directory / "model.safetensors")
-                chunk_vision_attention(model, 512)
-                self.model, self.processor = model, tokenizer
-                print(f"Model loaded in {monotonic() - load_started:.1f}s.", flush=True)
+                from experiment import load_model
+                model, _ = load_model("fp8", self.directory / "model.safetensors")
+            chunk_vision_attention(model, 512)
+            self.model, self.processor = model, tokenizer
+            print(f"Model loaded in {monotonic() - load_started:.1f}s.", flush=True)
 
-        if self.kind in ("fp8", "fp16"):
-            from experiment import infer_svg_text
-            original_generate = self.model.generate
-            try:
-                if on_text is not None:
-                    self.model.generate = partial(_generate_with_preview, original_generate, self.processor, on_text)
-                raw, tokens, seconds = infer_svg_text(self.model, self.processor, image, 30000)
-                mode = "live preview" if on_text is not None else "final SVG only"
-                print(f"{self.kind.upper()} ({mode}) generated {tokens:,} tokens in {seconds:.1f}s "
-                      f"including image encoding.", flush=True)
-            finally:
-                self.model.generate = original_generate
-        else:
-            from mlx_vlm import stream_generate
-            with TemporaryDirectory() as tmp:
-                path = Path(tmp) / "input.png"
-                ImageOps.pad(image, (2048, 2048), method=Image.Resampling.BICUBIC,
-                             color=(127, 127, 127)).save(path)
-                chunks = stream_generate(
-                    self.model, self.processor, "<image> SVG:", image=[str(path)],
-                    image_size=2048, base_size=2048, cropping=False, inference_mode=False,
-                    max_tokens=30000, temperature=0.0,
-                )
-                parts = []
-                with closing(chunks):
-                    for chunk in chunks:
-                        if chunk.text:
-                            parts.append(chunk.text)
-                            if on_text is not None:
-                                on_text(chunk.text)
-                raw = "".join(parts)
+        from experiment import infer_svg_text
+        original_generate = self.model.generate
+        try:
+            if on_text is not None:
+                self.model.generate = partial(_generate_with_preview, original_generate, self.processor, on_text)
+            raw, tokens, seconds = infer_svg_text(self.model, self.processor, image, 30000)
+            mode = "live preview" if on_text is not None else "final SVG only"
+            print(f"{self.kind.upper()} ({mode}) generated {tokens:,} tokens in {seconds:.1f}s "
+                  f"including image encoding.", flush=True)
+        finally:
+            self.model.generate = original_generate
         return extract_svg(raw)

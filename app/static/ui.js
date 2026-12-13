@@ -281,7 +281,10 @@ download.onclick = () => {
 fetch("/api/status")
   .then((r) => r.json())
   .then((info) => {
-    byId("engine").textContent = info.backend === "mlx" ? "Apple MLX · 8-bit" : `NVIDIA CUDA · ${info.backend.toUpperCase()}`;
+    byId("engine").textContent =
+      info.backend === "mlx"
+        ? `Apple MLX · ${info.variant === "bf16" ? "BF16" : "8-bit"}`
+        : `NVIDIA CUDA · ${info.backend.toUpperCase()}`;
     // Several drawings, keeping the closest: only where the backend can.
     for (let count = 1; count <= (info.max_candidates || 1); count++) tries.add(new Option(count, count));
     byId("tries-field").hidden = !(info.max_candidates > 1);

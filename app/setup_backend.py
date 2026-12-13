@@ -15,7 +15,19 @@ from t4_binary import environment as gguf_environment, executable as gguf_execut
 
 ROOT = Path(__file__).resolve().parent
 MODELS = ROOT / "models"
-MLX_REV = "943c534e25cb869bb7d755e813a2fa996ecdcc78"
+# Xylolabs' MLX conversions fix the CLIP layer-norm epsilon (1e-5, as in
+# Baidu's deepencoder.py). Unquantized bf16 needs about 9 GB at its peak,
+# so Macs with less memory than MLX_BF16_MEMORY get the 8-bit weights.
+MLX_WEIGHTS = {
+    "bf16": ("Xylolabs/Unlimited-SVG-MLX-bf16", "ca70bc4503bf8a301f44f6b0976e84edbaf4fdab"),
+    "8bit": ("Xylolabs/Unlimited-SVG-MLX-8bit", "a922d780293583b7608ce5650cbe952f49227e61"),
+}
+MLX_BF16_MEMORY = 24 * 2**30
+# Files of the earlier dennny123/Unlimited-SVG-mlx-8bit download, which
+# lay directly in the MLX model folder.
+MLX_OLD_FILES = ("model.safetensors", "model.safetensors.index.json", "config.json", "tokenizer.json",
+                 "tokenizer_config.json", "special_tokens_map.json", "processor_config.json", "chat_template.jinja",
+                 "sam_chunked_attention.py", "infer_mlx.py", "examples.png", "README.md", ".gitattributes")
 GGUF_Q5_REPO = "Xylolabs/Unlimited-SVG-GGUF"
 GGUF_Q5_REVISION = "aa0b9de041f76ef90ad6fb966c2be373fd0e8e49"
 GGUF_Q5 = "Unlimited-SVG-Q5_K_M.gguf"
@@ -118,6 +130,23 @@ def select_backend():
 
 
 PATHOPS = "skia-pathops==0.9.2"
+
+
+def mlx_precision():
+    """bf16 on Macs with enough unified memory, else 8bit."""
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return "bf16" if memory >= MLX_BF16_MEMORY else "8bit"
+
+
+def mlx_weights(directory):
+    """The installed MLX weights: (folder, precision). Installs from before
+    Xylolabs' weights keep dennny123's 8-bit files in the folder itself."""
+    marker = directory / "weights.txt"
+    if marker.is_file():
+        precision = marker.read_text(encoding="utf-8").strip()
+        if precision in MLX_WEIGHTS:
+            return directory / precision, precision
+    return directory, "8bit"
 
 
 def install(*packages):
@@ -237,11 +266,16 @@ def setup():
     install(PATHOPS)
     if kind == "mlx":
         install("mlx-vlm==0.8.1", "mlx==0.32.5", "transformers==5.24.1")
-        download("dennny123/Unlimited-SVG-mlx-8bit", MLX_REV, target)
+        precision = mlx_precision()
+        print(f"Downloading the {precision} MLX weights.", flush=True)
+        download(*MLX_WEIGHTS[precision], target / precision)
         import mlx.core as mx
         if not mx.metal.is_available():
             raise RuntimeError("MLX needs an available Apple Metal device.")
-        from mlx_vlm import load, stream_generate
+        import mlx_runner  # noqa: F401  (imports mlx-vlm)
+        write_marker(target / "weights.txt", precision)
+        for name in MLX_OLD_FILES:
+            (target / name).unlink(missing_ok=True)
     elif kind == "comfy":
         from comfy_runner import prepare
         kind = prepare(target, sm, driver)

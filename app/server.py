@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/status":
-            return self.reply(200, backend=converter.kind, busy=busy.locked(),
+            return self.reply(200, backend=converter.kind, variant=converter.variant, busy=busy.locked(),
                               max_candidates=converter.max_candidates)
         if path == "/":
             path = "/index.html"

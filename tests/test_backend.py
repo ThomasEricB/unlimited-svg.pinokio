@@ -159,6 +159,17 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(marker.read_text(), "comfy-cu130")
             self.assertEqual(setup.backend(), "comfy")
 
+    def test_mlx_weights_follow_memory_and_older_installs_keep_theirs(self):
+        for memory, expected in [(16 * 2**30, "8bit"), (24 * 2**30, "bf16"), (64 * 2**30, "bf16")]:
+            pages = {"SC_PAGE_SIZE": 16384, "SC_PHYS_PAGES": memory // 16384}
+            with self.subTest(memory=memory), patch.object(setup.os, "sysconf", pages.get, create=True):
+                self.assertEqual(setup.mlx_precision(), expected)
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.assertEqual(setup.mlx_weights(directory), (directory, "8bit"))
+            (directory / "weights.txt").write_text("bf16")
+            self.assertEqual(setup.mlx_weights(directory), (directory / "bf16", "bf16"))
+
     def test_converter_reopens_previously_installed_backends(self):
         with TemporaryDirectory() as temp, patch.object(sys, "prefix", temp):
             marker = Path(temp) / "ready"

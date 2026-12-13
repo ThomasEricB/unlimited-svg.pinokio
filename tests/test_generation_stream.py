@@ -97,20 +97,18 @@ class GenerationStreamTests(unittest.TestCase):
                 self.assertEqual(converter.generate(None), svg.encode())
                 self.assertEqual(reads, [])
 
-    def test_mlx_forwards_nonempty_chunks_before_resuming_the_generator(self):
+    def test_mlx_streams_the_runner_text_and_returns_the_svg(self):
         chunks = ['<svg xmlns="http://www.w3.org/2000/svg">', "<path/>", "</svg>"]
         received = []
 
-        def stream_generate(model, processor, prompt, **options):
-            self.assertEqual(prompt, "<image> SVG:")
-            self.assertEqual(options["max_tokens"], 30000)
+        def generate(image, on_text):
+            self.assertEqual(image.size, (4, 2))
             for index, text in enumerate(chunks):
-                yield SimpleNamespace(text="")
-                yield SimpleNamespace(text=text)
+                on_text(text)
                 self.assertEqual(received, chunks[:index + 1])
+            return "".join(chunks)
 
         converter = Converter.__new__(Converter)
-        converter.kind, converter.model, converter.processor = "mlx", object(), object()
-        with patch.dict(sys.modules, {"mlx_vlm": SimpleNamespace(stream_generate=stream_generate)}):
-            result = converter.generate(Image.new("RGB", (4, 2)), received.append)
+        converter.kind, converter.model = "mlx", SimpleNamespace(generate=generate)
+        result = converter.generate(Image.new("RGB", (4, 2)), received.append)
         self.assertEqual(result, "".join(chunks).encode())
