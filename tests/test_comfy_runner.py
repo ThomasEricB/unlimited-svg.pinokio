@@ -116,3 +116,64 @@ class FastSessionTests(unittest.TestCase):
         self.assertIsNone(session._ahead)
         self.assertEqual([cache.n for cache in session.state["layers"]], [11, 11])
 
+
+class DefsGuardTests(unittest.TestCase):
+    DEFS = '<svg><defs><linearGradient id="skin"/><radialGradient id="glow"/></defs>'
+
+    def test_finds_a_reference_to_an_id_defined_nowhere(self):
+        guard = comfy._DefsGuard()
+        text = self.DEFS + '<path fill="url(#skin)"/><path fill="url(#hair)"/>'
+        match, candidates = guard._wrong(text)
+        self.assertEqual((match.group(2), candidates), ("hair", ["skin", "glow"]))
+        self.assertIsNone(guard._wrong(text))
+
+    def test_offers_only_ids_of_the_kind_the_attribute_takes(self):
+        defs = '<svg><defs><linearGradient id="skin"/><filter id="blur"/><clipPath id="c"/></defs>'
+        for tail, expected in [('<path fill="url(#hair)"/>', ["skin"]), ('<g filter="url(#soft)"/>', ["blur"]),
+                               ('<g style="clip-path:url(#d)"/>', ["c"]), ('<use href="#x"/>', ["skin", "blur", "c"])]:
+            with self.subTest(tail=tail):
+                self.assertEqual(comfy._DefsGuard()._wrong(defs + tail)[1], expected)
+        self.assertIsNone(comfy._DefsGuard()._wrong(defs + '<g mask="url(#m)"/>'))
+
+    def test_leaves_defined_and_unfinished_references(self):
+        for tail in ['<path fill="url(#glow)"/>', '<path fill="url(#ha', '<g id="hair"/><use href="#hair"/>']:
+            with self.subTest(tail=tail):
+                self.assertIsNone(comfy._DefsGuard()._wrong(self.DEFS + tail))
+
+    def test_waits_for_the_end_of_defs(self):
+        self.assertIsNone(comfy._DefsGuard()._wrong('<svg><defs><linearGradient id="a" href="#b"/>'))
+
+
+@unittest.skipUnless(__import__("importlib").util.find_spec("torch"), "needs PyTorch")
+class LikeliestTests(unittest.TestCase):
+    def test_scores_every_token_of_each_id(self):
+        import torch
+
+        class Encoded:
+            def __init__(self, ids):
+                self.ids = ids
+
+        class Session:
+            # Token 1 starts both ids; after it, token 3 is far likelier than 2.
+            tok = type("Tok", (), {"encode": staticmethod(
+                lambda text, add_special_tokens: Encoded({"ab)": [1, 2], "ac)": [1, 3]}[text]))})
+
+            def __init__(self):
+                self.fed = []
+
+            @property
+            def logits(self):
+                return torch.tensor([0.0, 5.0, 0.0, 4.0]) if self.fed else torch.tensor([0.0, 5.0, 0.0, 0.0])
+
+            def mark(self):
+                return list(self.fed)
+
+            def rewind(self, mark):
+                self.fed = list(mark)
+
+            def feed(self, ids):
+                self.fed += ids
+
+        session = Session()
+        self.assertEqual(comfy._likeliest(session, ["ab", "ac"], ")"), "ac")
+        self.assertEqual(session.fed, [])

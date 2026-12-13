@@ -79,6 +79,26 @@ ESCAPE_TEMPERATURE = 0.6
 # Tokens sampled after an escape before decoding turns greedy again.
 ESCAPE_TOKENS = 300
 BOUNDARY_HISTORY = 256
+# Live <defs> guard: references to ids the drawing never defined are caught
+# as they are written. Fixes per drawing, ids scored per fix, and the room
+# in the context a fix needs.
+DEFS_FIXES = 12
+DEFS_CANDIDATES = 32
+DEFS_ROOM = 512
+DEFINED_ID = re.compile(r'\bid="([^"]+)"')
+DEFINED_ELEMENT = re.compile(r'<([A-Za-z][\w:.-]*)\b[^>]*?\sid="([^"]+)"')
+REFERENCE = re.compile(r'(url\(#|href="#)([^)"\'\s]+)([)"\'])')
+# The attribute a url(#...) is in, and the elements it may point at: a
+# gradient in a filter attribute is as wrong as a missing one.
+REFERENCE_ATTRIBUTE = re.compile(r'([\w:-]+)\s*[=:]\s*["\']?\s*$')
+REFERENCE_KINDS = {
+    "fill": {"linearGradient", "radialGradient", "pattern"},
+    "stroke": {"linearGradient", "radialGradient", "pattern"},
+    "filter": {"filter"},
+    "clip-path": {"clipPath"},
+    "mask": {"mask"},
+    "marker-start": {"marker"}, "marker-mid": {"marker"}, "marker-end": {"marker"}, "marker": {"marker"},
+}
 
 
 def repeating(history, window=LOOP_WINDOW):
@@ -352,6 +372,9 @@ class ComfyRunner:
         # picture in one <g>, and a rewind to the last top-level point would
         # throw away everything drawn in it.
         boundaries = deque(maxlen=BOUNDARY_HISTORY)
+        # Points after each recent token, (mark, text length), for the guard.
+        token_ends = deque(maxlen=BOUNDARY_HISTORY)
+        guard = _DefsGuard() if isinstance(session, _Session) else None
         escapes = 0
         quiet_until = 0
         greedy_from = 0
@@ -378,6 +401,18 @@ class ComfyRunner:
                     break
                 if clean:
                     boundaries.append((session.light_mark(), len(streamed), tuple(depth.open)))
+                if guard is not None and ('"' in fragment or ")" in fragment):
+                    fixed = guard.repair(session, streamed, token_ends, boundaries)
+                    if fixed is not None:
+                        length, text, depth = fixed
+                        streamed = streamed[:length] + text
+                        if on_rewind is not None:
+                            on_rewind(length)
+                        if on_text is not None:
+                            on_text(text)
+                        decoder = DecodeStream(skip_special_tokens=True)
+            if guard is not None:
+                token_ends.append((session.light_mark(), len(streamed)))
             count = len(session.tokens)
             if session.temperature > 0 and count >= greedy_from:
                 # Sampling only has to get past the repeated spot; the rest of
@@ -443,6 +478,112 @@ class ComfyRunner:
             except _OutOfContext:
                 pass
         return streamed[:length] + closers, streamed, stop, length
+
+
+class _DefsGuard:
+    """Catch a reference to an id the drawing never defined as it is written,
+    and let the model choose among the ids its <defs> do define.
+
+    A renderer paints a shape whose fill or gradient is missing with nothing
+    at all. extract_svg mends a misspelt id that shares a prefix with a real
+    one; this also mends a name that matches nothing, by the model's own
+    choice. Only references after </defs> to an id defined nowhere yet are
+    touched. Ported from the live <defs> constraint in
+    filliptm/ComfyUI-FL-UnlimitedSVG (MIT), which scores only each id's first
+    token; this scores the whole id."""
+
+    def __init__(self):
+        self.checked = 0
+        self.fixes = 0
+        # Each wrong id is pointed at the same id every time it recurs.
+        self.chosen = {}
+
+    def _wrong(self, streamed):
+        """The first new reference to an undefined id: (match, <defs> ids of
+        the kind it may point at)."""
+        end = streamed.find("</defs>")
+        if end < 0:
+            return None
+        start = max(end + len("</defs>"), self.checked)
+        found = None
+        defined = None
+        for match in REFERENCE.finditer(streamed, start):
+            if defined is None:
+                defined = set(DEFINED_ID.findall(streamed))
+            if match.group(2) not in defined:
+                found = match
+                break
+        if found is None:
+            # A reference still being written ends within the last few characters.
+            self.checked = max(start, len(streamed) - 64)
+            return None
+        self.checked = found.end()
+        kinds = None
+        if found.group(1) == "url(#":
+            attribute = REFERENCE_ATTRIBUTE.search(streamed, max(0, found.start() - 40), found.start())
+            kinds = REFERENCE_KINDS.get(attribute.group(1)) if attribute else None
+            if kinds is None:
+                return None
+        defs = streamed[max(0, streamed.find("<defs")):end]
+        candidates = list(dict.fromkeys(i for tag, i in DEFINED_ELEMENT.findall(defs)
+                                        if kinds is None or tag in kinds))
+        return (found, candidates) if candidates else None
+
+    def repair(self, session, streamed, token_ends, boundaries):
+        """Rewrite the reference; (text length kept, new text after it, depth
+        tracker) or None when nothing changed."""
+        if self.fixes >= DEFS_FIXES:
+            return None
+        wrong = self._wrong(streamed)
+        if wrong is None or not session.room(DEFS_ROOM):
+            return None
+        match, candidates = wrong
+        start, closer = match.start(2), match.group(3)
+        target = next(((mark, length) for mark, length in reversed(token_ends) if length <= start), None)
+        if target is None:
+            return None
+        mark, length = target
+        session.rewind(mark)
+        head = streamed[length:start]
+        session.feed_text(head)
+        choice = self.chosen.get(match.group(2))
+        if choice not in candidates:
+            choice = _likeliest(session, candidates[:DEFS_CANDIDATES], closer)
+            self.chosen[match.group(2)] = choice
+        session.feed_text(choice + closer)
+        self.fixes += 1
+        text = head + choice + closer
+        self.checked = length + len(text)
+        print(f"Pointed #{match.group(2)} at #{choice}, which the drawing defines.", flush=True)
+        # Rebuild the tag tracker from the last point before the change.
+        while boundaries and boundaries[-1][1] > length:
+            boundaries.pop()
+        while token_ends and token_ends[-1][1] > length:
+            token_ends.pop()
+        kept = boundaries[-1] if boundaries else None
+        depth = _Depth(kept[2] if kept else ())
+        depth.feed((streamed[:length] + text)[kept[1] if kept else 0:])
+        return length, text, depth
+
+
+def _likeliest(session, candidates, closer):
+    """The candidate id the model finds most likely here, followed by closer."""
+    import torch
+    base = session.mark()
+    best, best_score = candidates[0], float("-inf")
+    for candidate in candidates:
+        ids = session.tok.encode(candidate + closer, add_special_tokens=False).ids
+        score = 0.0
+        for index, token in enumerate(ids):
+            score += float(torch.log_softmax(session.logits, dim=-1)[token])
+            if score <= best_score:
+                break
+            if index + 1 < len(ids):
+                session.feed([token])
+        if score > best_score:
+            best, best_score = candidate, score
+        session.rewind(base)
+    return best
 
 
 def _can_render():
