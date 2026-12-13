@@ -18,6 +18,9 @@ CHECKPOINT = "text_encoders/unlimited_svg_bf16.safetensors"
 RESVG = "resvg-py==0.5.0"
 # Applies clip paths to the exported SVG's shapes (see flatten.py).
 PATHOPS = "skia-pathops==0.9.2"
+# Triton for the fast decoder (fast_decode.py). PyTorch's Linux wheels bring
+# it; on Windows it is the triton-windows build for each PyTorch minor.
+TRITON_WINDOWS = {"2.12.1": "triton-windows==3.7.1.post27", "2.10.0": "triton-windows==3.6.0.post26"}
 # Restoration upscaler for small sources (Real-ESRGAN anime 6B, BSD-3-Clause),
 # loaded with spandrel from ComfyUI's requirements.
 UPSCALER = "upscale/RealESRGAN_x4plus_anime_6B.pth"
@@ -144,6 +147,8 @@ def prepare(directory, sm, driver):
     print(f"Installing ComfyUI with prebuilt PyTorch {wheel} for sm_{sm}.", flush=True)
     install = ["uv", "pip", "install", "--python", str(python), "--only-binary", ":all:"]
     torch_pins = [f"torch=={torch_version}+{wheel}", f"torchvision=={vision_version}+{wheel}"]
+    if os.name == "nt":
+        torch_pins.append(TRITON_WINDOWS[torch_version])
     subprocess.run([*install, "--torch-backend", wheel, *torch_pins, RESVG, PATHOPS, "-r", str(core / "requirements.txt")],
                    check=True)
     download("nynxz/Unlimited-SVG", WEIGHTS, directory, CHECKPOINT)
@@ -187,6 +192,7 @@ class ComfyRunner:
             raise RuntimeError(f"PyTorch cannot see the selected sm_{sm} NVIDIA GPU. Check CUDA_VISIBLE_DEVICES.")
         self.directory = directory
         self.upscaler = None
+        self.weights = None
         self._load(directory, torch.device("cuda", index))
 
     def _load(self, directory, device):
@@ -236,10 +242,11 @@ class ComfyRunner:
             clip.load_model(tokens)
             model.set_clip_options({"layer": None, "execution_device": device})
             with comfy.model_management.cuda_device_context(device), comfy.ops.use_quantized_matmul(model, device):
-                session = _Session(model, clip.tokenizer.tok, items, device)
+                fast = self._fast(model, device)
+                session = _Session(model, clip.tokenizer.tok, items, device, fast)
                 if negative is not None:
                     masked = [item for item, _ in next(iter(prompt(negative).values()))[0]]
-                    session = _Contrast(session, _Session(model, clip.tokenizer.tok, masked, device))
+                    session = _Contrast(session, _Session(model, clip.tokenizer.tok, masked, device, fast))
                 # Finishing early only cuts close-ups short, never the drawing itself.
                 body, streamed, stop, kept_length = self._draw(session, on_text, on_rewind, max_tokens,
                                                                None if repair else finish)
@@ -261,6 +268,20 @@ class ComfyRunner:
         if repair:
             print(f"Finished in {monotonic() - started:.2f}s.", flush=True)
         return text
+
+    def _fast(self, model, device):
+        """A fast decoder factory for sessions, or None for the node's PyTorch path."""
+        import fast_decode
+        if not fast_decode.available(device):
+            return None
+        net = model.net
+        if self.weights is None or not self.weights.current(net):
+            self.weights = fast_decode.Weights(net, device)
+            if not self.weights.ok:
+                print("Fast decoding is off: ComfyUI did not keep every weight on the GPU.", flush=True)
+        if not self.weights.ok:
+            return None
+        return partial(fast_decode.Decoder, self.weights, device=device)
 
     def _upscaled(self, image):
         """Small sources upscaled 4x with Real-ESRGAN (anime 6B), others unchanged.
@@ -440,9 +461,14 @@ class _Session:
     """Greedy decoder over the node's model that can rewind its KV cache.
 
     The node's own generate() only runs forward. Repairs need to try a shape,
-    look at it, and take it back, so this keeps the cache and position itself."""
+    look at it, and take it back, so this keeps the cache and position itself.
 
-    def __init__(self, model, tok, items, device):
+    With a fast decoder (fast_decode.py), greedy steps are decoded MULTI at a
+    time on the GPU and handed out one by one. Those tokens are already in
+    the cache past the session's position; any other call first settles the
+    session at its position, so the ones not taken are simply overwritten."""
+
+    def __init__(self, model, tok, items, device, fast=None):
         self.model, self.tok, self.device = model, tok, device
         self.dtype = model.compute_dtype
         self.limit = model.net.config.max_position_embeddings - 1
@@ -450,7 +476,29 @@ class _Session:
         self.tokens = []
         self.temperature = 0.0
         self.generator = None
-        self.logits = self._forward(model._build_embeds(items, device, self.dtype))
+        # Tokens decoded ahead: [tokens, logits after each, first position, taken].
+        self._ahead = None
+        self._logits = self._forward(model._build_embeds(items, device, self.dtype))
+        self.fast = fast(self.state) if fast is not None else None
+
+    @property
+    def logits(self):
+        if self._ahead is not None and self._logits is None:
+            _, history, _, taken = self._ahead
+            self._logits = history[taken - 1].clone()
+        return self._logits
+
+    @logits.setter
+    def logits(self, value):
+        self._logits = value
+
+    def _settle(self):
+        """Drop the tokens decoded ahead and point the cache at the position."""
+        if self._ahead is not None:
+            self._logits = self.logits
+            self._ahead = None
+        for cache in self.state["layers"]:
+            cache.n = self.state["pos"]
 
     def _forward(self, embeds):
         hidden = self.model.net.model.forward_embeds(embeds, self.state)[:, -1]
@@ -461,12 +509,26 @@ class _Session:
         return self.model.net.model.embed_tokens(
             torch.tensor([ids], dtype=torch.long, device=self.device), out_dtype=self.dtype)
 
+    def _reserve(self, count):
+        """Grow the cache to hold `count` more tokens, as the node's would."""
+        for cache in self.state["layers"]:
+            cache._ensure_capacity(self.state["pos"] + count, cache.k)
 
+    def _fast_call(self, call):
+        """call() on the fast decoder, or None after turning it off on failure."""
+        import fast_decode
+        try:
+            return call()
+        except Exception as exc:  # a kernel that fails to build or launch
+            fast_decode.disable(f"{type(exc).__name__}: {exc}")
+            self.fast = None
+            return None
 
     def room(self, count):
         return self.state["pos"] + count <= self.limit
 
     def mark(self):
+        self._settle()
         return self.state["pos"], len(self.tokens), self.logits
 
     def light_mark(self):
@@ -475,6 +537,7 @@ class _Session:
 
     def rewind(self, mark):
         position, count, logits = mark
+        self._settle()
         if logits is None:
             # Rewind one token further and feed it again to get its logits back.
             last = self.tokens[count - 1]
@@ -485,18 +548,45 @@ class _Session:
         for cache in self.state["layers"]:
             cache.n = position
         del self.tokens[count:]
-        self.logits = logits
+        self._logits = logits
 
     def feed(self, ids):
         if not ids:
             return
+        self._settle()
         if not self.room(len(ids)):
             raise _OutOfContext
-        self.logits = self._forward(self._embed(ids))
+        if self.fast is not None and len(ids) == 1:
+            position = self.state["pos"]
+            self._reserve(1)
+            logits = self._fast_call(lambda: self.fast.feed(ids[0], position))
+            if logits is not None:
+                self._logits = logits
+                self.state["pos"] = position + 1
+                for cache in self.state["layers"]:
+                    cache.n = position + 1
+                self.tokens.extend(ids)
+                return
+        self._logits = self._forward(self._embed(ids))
         self.tokens.extend(ids)
 
     def feed_text(self, text):
         self.feed(self.tok.encode(text, add_special_tokens=False).ids)
+
+    def _decode_ahead(self):
+        """Decode MULTI greedy tokens ahead on the GPU; False if it cannot."""
+        import fast_decode
+        if self.fast is None or not self.room(fast_decode.MULTI):
+            return False
+        self._settle()
+        position = self.state["pos"]
+        self._reserve(fast_decode.MULTI)
+        result = self._fast_call(lambda: self.fast.run(self.logits, position))
+        if result is None:
+            return False
+        tokens, history = result
+        self._ahead = [tokens, history, position, 0]
+        return True
 
     def step(self):
         """Append the next token; None at end of text or of the context.
@@ -510,6 +600,20 @@ class _Session:
             probs = torch.softmax(self.logits / self.temperature, dim=-1)
             token = int(torch.multinomial(probs, 1, generator=self.generator))
         else:
+            ahead = self._ahead
+            if (ahead is None or ahead[3] == len(ahead[0])) and self._decode_ahead():
+                ahead = self._ahead
+            if ahead is not None and ahead[3] < len(ahead[0]):
+                tokens, _, position, taken = ahead
+                token = tokens[taken]
+                if token == EOS_TOKEN or not self.room(1):
+                    self._settle()
+                    return None
+                ahead[3] = taken + 1
+                self._logits = None
+                self.state["pos"] = position + taken + 1
+                self.tokens.append(token)
+                return token
             token = int(self.logits.argmax())
         if token == EOS_TOKEN or not self.room(1):
             return None
