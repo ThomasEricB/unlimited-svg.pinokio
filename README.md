@@ -12,13 +12,15 @@ This launcher adds a local browser interface to Baidu’s Unlimited-SVG model. B
 
 | System | Inference backend |
 | --- | --- |
-| Apple Silicon Mac | 8-bit MLX with Metal. Tested on an M1 Max. |
+| Apple Silicon Mac | MLX with Metal: unquantized BF16 weights with 24 GB of memory or more, 8-bit below. |
 | Windows x64 or Linux x86-64 with a native BF16 NVIDIA GPU | ComfyUI with the Nynxz Unlimited-SVG node. Includes RTX 30, 40 and 50 series, and Colab L4, A100 and H100 GPUs. |
 | Compatible x86-64 Linux Turing GPU, including Colab T4 | Published CUDA GGUF command-line runner. Requires compute capability 7.5, glibc 2.38+ and NVIDIA driver 580.65.06+. |
 
-**Modern NVIDIA GPUs** use one 6.21 GiB BF16 checkpoint with the tokenizer and vision encoder included. The launcher installs pinned ComfyUI and node code with prebuilt PyTorch wheels in an app-local environment. It uses ComfyUI's memory management and the node's chunked vision attention. The browser receives text as the model decodes it and displays each completed shape. The model stays loaded between requests. The node author reports a 7.24 GB peak on an RTX 5090. RTX 5080 timing and the memory available to a physical 8 GB card have not been measured here. [ComfyUI node and benchmarks](https://github.com/Nynxz/ComfyUI-UnlimitedSVG) · [Checkpoint](https://huggingface.co/nynxz/Unlimited-SVG)
+**Modern NVIDIA GPUs** use one 6.21 GiB BF16 checkpoint with the tokenizer and vision encoder included. The launcher installs pinned ComfyUI and node code with prebuilt PyTorch wheels in an app-local environment. It uses ComfyUI's memory management and the node's chunked vision attention. Decoding runs fused Triton kernels in CUDA graphs, ported from [filliptm/ComfyUI-FL-UnlimitedSVG](https://github.com/filliptm/ComfyUI-FL-UnlimitedSVG) (MIT), which write about 800 tokens a second on an RTX 5090, three times the node's own decoder; without Triton or on a GPU before the RTX 30 series it falls back to the node's decoder. The browser receives text as the model decodes it and displays each completed shape. The model stays loaded between requests. The node author reports a 7.24 GB peak on an RTX 5090. RTX 5080 timing and the memory available to a physical 8 GB card have not been measured here. [ComfyUI node and benchmarks](https://github.com/Nynxz/ComfyUI-UnlimitedSVG) · [Checkpoint](https://huggingface.co/nynxz/Unlimited-SVG)
 
 **On Colab**, select a GPU runtime before running Install. A compatible T4 uses Q5_K_M with at least 7 GiB of free VRAM, otherwise Q4_K_M. Install tests the selected weights and retries Q4 on a Q5 allocation failure. The T4 runner loads the model for each conversion. It converted a 165 × 370 illustration in 36 seconds on a Colab T4, including loading. Detailed images can take longer. [T4 binary](https://huggingface.co/faisalhr1997/Unlimited-SVG-GGUF-Colab/tree/7897280dfdb1a55a54de95558ceda3ff5692aea9)
+
+**On a Mac** the converter uses [Xylolabs' MLX weights](https://huggingface.co/Xylolabs/Unlimited-SVG-MLX-bf16) and their runner, as proposed for Baidu's repository in [PR #27](https://github.com/baidu/Unlimited-SVG/pull/27): the vision encoder runs in float32 and the image reaches it as Baidu's code prepares it. Macs with 24 GB or more get the unquantized weights (6.7 GB), others the 8-bit ones (3.9 GB). This runner has not yet been tested on a Mac.
 
 Fresh installs on other older NVIDIA configurations, AMD, Intel and CPU-only machines are unsupported. Previously installed FP8, FP16 or resident GGUF backends can still be started.
 
@@ -26,7 +28,7 @@ Fresh installs on other older NVIDIA configurations, AMD, Intel and CPU-only mac
 
 1. Install [Pinokio Desktop](https://desktop.pinokio.co/), then select **Install with Pinokio** at the top of this README to open the launcher.
 2. Open **Unlimited SVG** in Pinokio and select **Install**. Pinokio sets up Python and downloads the model for your machine.
-3. Select **Start** and open **Open Web UI**. Drop an image onto **Original** or select **choose a file**, then **Convert**. The model loads on the first conversion. Once it begins producing shapes, the preview draws them as they arrive and a pen marks the current point.
+3. Select **Start** and open **Open Web UI**. Drop an image onto **Original** or select **choose a file**, then **Convert**. On NVIDIA GPUs, **Drawings** draws up to four versions and keeps the one closest to your image: the first as the model finds most likely, the others sampled, as Baidu suggests for photos. Each extra drawing adds the time of one drawing. The model loads on the first conversion. Once it begins producing shapes, the preview draws them as they arrive and a pen marks the current point.
 4. Compare both previews and select **Download SVG**. Select **Replace image** to convert another file.
 
 Install uses Pinokio's selected GPU, CUDA visibility and the driver version. Modern NVIDIA installs download the matching PyTorch CUDA runtime, the ComfyUI dependencies, the checkpoint and the 17 MB Real-ESRGAN upscaler for small images. The T4 install reuses available runtime libraries and fetches missing libraries as wheels. Both NVIDIA paths run an image-generation probe before activating the backend.
@@ -47,13 +49,13 @@ Greedy decoding can repeat one shape forever on photos and pixel art. When that 
 
 Images under 512 pixels on their longer side are first upscaled 4× with [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (anime 6B model, downloaded by Install). The model pads every image to 2048 pixels with plain resampling, so a small logo would otherwise reach it as a blur.
 
-The input limit is **20 MiB and 24 megapixels**. The converter processes images locally, preserves their aspect ratio on a square working canvas, and composites transparency over white. 16-bit grayscale PNGs are scaled to 8 bits first, so they keep their tones instead of turning white. When the model gives two elements the same id, the later ones are renamed, so every renderer shows what browsers show. Small XML mistakes no longer fail the conversion: control markers the model leaks into its text are removed ([PR #14](https://github.com/baidu/Unlimited-SVG/pull/14)), a duplicate attribute or bare `&` is fixed, and a tag the parser rejects is dropped on its own, keeping the rest. A paint reference with a misspelt id, such as `#skinGrad` for `#skinGradient`, is pointed at the one id it matches, since renderers draw such a shape with no fill at all. The repair is ported from [NidAll/ComfyUI-Unlimited-SVG](https://github.com/NidAll/ComfyUI-Unlimited-SVG) (MIT); a repaired drawing that no longer draws anything is rejected, following [kiyohken2000/unlimited-svg-poc](https://github.com/kiyohken2000/unlimited-svg-poc).
+The input limit is **20 MiB and 24 megapixels**. The converter processes images locally, preserves their aspect ratio on a square working canvas, and composites transparency over white. 16-bit grayscale PNGs are scaled to 8 bits first, so they keep their tones instead of turning white. When the model gives two elements the same id, the later ones are renamed, so every renderer shows what browsers show. Small XML mistakes no longer fail the conversion: control markers the model leaks into its text are removed ([PR #14](https://github.com/baidu/Unlimited-SVG/pull/14)), a duplicate attribute or bare `&` is fixed, and a tag the parser rejects is dropped on its own, keeping the rest. A paint reference with a misspelt id, such as `#skinGrad` for `#skinGradient`, is pointed at the one id it matches, since renderers draw such a shape with no fill at all. On NVIDIA GPUs a reference to a name the drawing never defined is caught as the model writes it: the model chooses again among the gradients, patterns or filters its `<defs>` do define, whichever kind the attribute takes, following the live `<defs>` constraint of filliptm's node. The repair is ported from [NidAll/ComfyUI-Unlimited-SVG](https://github.com/NidAll/ComfyUI-Unlimited-SVG) (MIT); a repaired drawing that no longer draws anything is rejected, following [kiyohken2000/unlimited-svg-poc](https://github.com/kiyohken2000/unlimited-svg-poc).
 
 Some viewers, including KDE's (Qt), ignore SVG clip paths and draw clipped shapes in full. The saved SVG has each clipped shape cut to its clip outline instead, with clipped strokes turned into filled outlines, so every viewer shows the drawing browsers show. Shapes that cannot be cut exactly, such as text, keep their clip path.
 
 ## Update or reset
 
-Stop the app in Pinokio and select **Update** to pull the tracking branch and install the backend for the selected machine. **Reset** removes the app's local environments, engines and models. SVGs saved in your Downloads folder stay there.
+Stop the app in Pinokio and select **Update** to pull the tracking branch and install the backend for the selected machine. On a Mac, Update replaces the earlier 8-bit weights with Xylolabs' weights. **Reset** removes the app's local environments, engines and models. SVGs saved in your Downloads folder stay there.
 
 ## Local API
 
@@ -61,13 +63,13 @@ Use the URL Pinokio shows under **Open Web UI**. Replace port `12345` in the exa
 
 | Request | Response |
 | --- | --- |
-| `GET /api/status` | JSON with the active backend (`mlx`, `comfy`, `gguf`, or an earlier `fp8` / `fp16` installation) and a `busy` boolean. |
-| `POST /api/convert` | Send the raw image bytes with a content length and a content type of `image/png`, `image/jpeg`, `image/webp`, or `application/octet-stream`. A successful response contains the SVG as `image/svg+xml`. |
+| `GET /api/status` | JSON with the active backend (`mlx`, `comfy`, `gguf`, or an earlier `fp8` / `fp16` installation), `variant` (`bf16` or `8bit` for MLX), a `busy` boolean and `max_candidates`, the most drawings one conversion may choose from (4 with `comfy`, otherwise 1). |
+| `POST /api/convert` | Send the raw image bytes with a content length and a content type of `image/png`, `image/jpeg`, `image/webp`, or `application/octet-stream`. A successful response contains the SVG as `image/svg+xml`. Add `?candidates=3` to draw three and keep the closest. |
 | `POST /api/finish` | Ends a running repair early; the conversion returns the drawing improved so far. JSON `{"finishing": true}` while a conversion runs. |
 
 To follow a drawing as it is generated, add `Accept: application/x-ndjson` to the same POST. Each newline-delimited JSON record has a `text` field containing the next fragment of model output. A record with a `rewind` field (for example `{"rewind": 5314}`) means the app took back text: keep only the first `rewind` characters received so far, then append later `text` fragments. A record with a `status` field reports the repair's progress. The terminal record has either an `svg` field containing the complete validated drawing or an `error` field. Only the terminal SVG is ready to save.
 
-Errors include a JSON `error` message. HTTP 400 means an unreadable image. HTTP 409 means another conversion is running. HTTP 422 means the model produced an incomplete or invalid drawing.
+Errors include a JSON `error` message. HTTP 400 means an unreadable image or a `candidates` value above `max_candidates`. HTTP 409 means another conversion is running. HTTP 422 means the model produced an incomplete or invalid drawing.
 
 On the T4 GGUF path the Pinokio terminal prints the selected model, device and total request time.
 
