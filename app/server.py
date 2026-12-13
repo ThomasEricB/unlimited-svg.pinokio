@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -66,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(fields, ensure_ascii=False).encode("utf-8") + b"\n")
         self.wfile.flush()
 
-    def stream_image(self, image):
+    def stream_image(self, image, candidates):
         pending = []
         lock = Lock()
         closed = False
@@ -91,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise BrokenPipeError("Preview client disconnected")
                 pending.append({"status": message})
 
-        generation = worker.submit(converter.generate, image, collect, rewind, status, finish)
+        generation = worker.submit(converter.generate, image, collect, rewind, status, finish, candidates)
         try:
             while True:
                 done, _ = wait((generation,), timeout=PREVIEW_INTERVAL)
@@ -121,7 +121,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/status":
-            return self.reply(200, backend=converter.kind, busy=busy.locked())
+            return self.reply(200, backend=converter.kind, busy=busy.locked(),
+                              max_candidates=converter.max_candidates)
         if path == "/":
             path = "/index.html"
         if path not in ASSETS:
@@ -138,6 +139,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, finishing=busy.locked())
         if path != "/api/convert":
             return self.reply(404, error="Unknown endpoint.")
+        try:
+            candidates = int(parse_qs(urlsplit(self.path).query).get("candidates", ["1"])[0])
+        except ValueError:
+            candidates = 0
+        if not 1 <= candidates <= converter.max_candidates:
+            return self.reply(400, error=f"candidates must be a whole number from 1 to {converter.max_candidates}.")
         if self.headers.get_content_type() not in {"image/png", "image/jpeg", "image/webp", "application/octet-stream"}:
             return self.reply(415, error="Send a PNG, JPEG, or WebP image.")
         try:
@@ -157,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                 image = read_image(self.rfile.read(size))
             except (ValueError, TimeoutError) as exc:
                 return self.reply(400, error=str(exc))
-            self.convert_image(image)
+            self.convert_image(image, candidates)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             # A preview client closed during generation. The worker unwinds
             # before releasing the lock so another request can reuse the model.
@@ -165,16 +172,16 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             busy.release()
 
-    def convert_image(self, image):
+    def convert_image(self, image, candidates=1):
         streaming = "application/x-ndjson" in self.headers.get("Accept", "").lower()
         if streaming:
             self.headers_for(200, "application/x-ndjson; charset=utf-8")
         try:
             if streaming:
-                svg = self.stream_image(image)
+                svg = self.stream_image(image, candidates)
                 self.record(svg=svg.decode("utf-8"))
             else:
-                svg = worker.submit(converter.generate, image, None, None, None, finish).result()
+                svg = worker.submit(converter.generate, image, None, None, None, finish, candidates).result()
                 self.send(200, svg, "image/svg+xml")
             return
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):

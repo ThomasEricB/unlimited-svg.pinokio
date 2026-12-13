@@ -5,7 +5,7 @@ launches and a host round trip, which leaves a fast GPU mostly idle. This
 runs the same layers with fused Triton kernels, writes into the node's own
 KV cache and weights in place (no copies), and replays whole decode steps as
 CUDA graphs: one step to feed a chosen token, or MULTI greedy steps with the
-argmax on the GPU, so the host reads MULTI tokens at once.
+argmax (or a sample) on the GPU, so the host reads MULTI tokens at once.
 
 The kernels are ported from modules/kernels.py and modules/decoder.py in
 filliptm/ComfyUI-FL-UnlimitedSVG (MIT, Fillip / Machine Delusions). The
@@ -27,7 +27,7 @@ try:
 except Exception:  # ImportError, or a broken Triton install
     triton = tl = None
 
-# Greedy decode steps per graph replay. More steps save host round trips; a
+# Decode steps per graph replay. More steps save host round trips; a
 # step the drawing loop does not use costs one wasted token of GPU time.
 MULTI = 8
 # Split-K parts per head in the flash-decoding attention.
@@ -374,6 +374,10 @@ class Decoder:
         self.logits = e(vocab, dtype=f32)
         self.out = torch.zeros(MULTI, dtype=torch.long, device=device)
         self.history = e(MULTI, vocab, dtype=f32)
+        # Sampling: Gumbel noise per step and the temperature. The argmax of
+        # logits / T + Gumbel noise is a sample of softmax(logits / T).
+        self.noise = e(MULTI, vocab, dtype=f32)
+        self.temp = torch.ones(1, device=device, dtype=f32)
         # The RoPE tables for every position, from the node's own cache.
         rope = state["rope"]
         rope.get(0, rope_len(state))
@@ -436,11 +440,12 @@ class Decoder:
         self.logits.copy_(self.lm.view(-1))
         self.pos.add_(1)
 
-    def _multi(self):
-        """MULTI greedy steps from self.logits: each picks the argmax, feeds it,
-        and keeps the logits that follow it."""
+    def _multi(self, sample=False):
+        """MULTI steps from self.logits: each picks the argmax, or a sample,
+        feeds it, and keeps the logits that follow it."""
         for j in range(MULTI):
-            torch.argmax(self.logits, dim=0, keepdim=True, out=self.token)
+            scores = self.logits / self.temp + self.noise[j] if sample else self.logits
+            torch.argmax(scores, dim=0, keepdim=True, out=self.token)
             self.out[j:j + 1].copy_(self.token)
             self._layers()
             self.history[j].copy_(self.logits)
@@ -476,14 +481,20 @@ class Decoder:
         self._replay("one", self._layers)
         return self.logits.clone()
 
-    def run(self, logits, position):
-        """MULTI greedy tokens after `logits`, fed from `position` on.
+    def run(self, logits, position, temperature=0.0, generator=None):
+        """MULTI tokens after `logits`, fed from `position` on: greedy, or
+        sampled at `temperature` with `generator`.
 
         Returns the tokens and, for each, the logits that follow it (rows of
         a buffer the next call overwrites)."""
         self.pos.fill_(position)
         self.logits.copy_(logits)
-        self._replay("multi", self._multi)
+        if temperature > 0:
+            self.noise.exponential_(generator=generator).log_().neg_()
+            self.temp.fill_(temperature)
+            self._replay("sample", lambda: self._multi(sample=True))
+        else:
+            self._replay("multi", self._multi)
         return self.out.tolist(), self.history
 
 

@@ -65,8 +65,8 @@ class _Ahead:
         self.tokens, self.calls = tokens, []
         self.history = torch.arange(len(tokens), dtype=torch.float32)[:, None].repeat(1, 4)
 
-    def run(self, logits, position):
-        self.calls.append(position)
+    def run(self, logits, position, temperature=0.0, generator=None):
+        self.calls.append((position, temperature))
         return list(self.tokens), self.history
 
     def feed(self, token, position):
@@ -93,9 +93,18 @@ class FastSessionTests(unittest.TestCase):
             self.assertEqual(session.step(), token)
             self.assertEqual(session.state["pos"], 11 + i)
             self.assertEqual(float(session.logits[0]), i)
-        self.assertEqual(session.fast.calls, [10])
+        self.assertEqual(session.fast.calls, [(10, 0.0)])
         session.step()
-        self.assertEqual(session.fast.calls, [10, 10 + fast_decode.MULTI])
+        self.assertEqual(session.fast.calls, [(10, 0.0), (10 + fast_decode.MULTI, 0.0)])
+
+    def test_a_new_temperature_decodes_again_from_the_position(self):
+        session = self.session([5, 6, 7, 8, 9, 10, 11, 12])
+        session.generator = object()
+        session.step(), session.step()
+        session.temperature = 0.6
+        self.assertEqual(session.step(), 5)
+        self.assertEqual(session.fast.calls, [(10, 0.0), (12, 0.6)])
+        self.assertEqual(session.tokens, [5, 6, 5])
 
     def test_end_of_text_settles_before_it(self):
         session = self.session([5, 6, comfy.EOS_TOKEN, 8, 9, 10, 11, 12])

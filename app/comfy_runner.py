@@ -76,6 +76,13 @@ NUMBER = re.compile(r"\d+(?:\.\d+)?|\.\d+")
 # as rewind points.
 LOOP_ESCAPES = 3
 ESCAPE_TEMPERATURE = 0.6
+# Best of several drawings: the first is greedy, the others are sampled at
+# this temperature (Baidu's photo setting) from the same image prefill.
+CANDIDATE_TEMPERATURE = 0.6
+MAX_CANDIDATES = 4
+# Tokens fed at once when a chosen candidate is fed back: the node builds
+# an attention mask of this many rows by the whole context.
+FEED_CHUNK = 2048
 # Tokens sampled after an escape before decoding turns greedy again.
 ESCAPE_TOKENS = 300
 BOUNDARY_HISTORY = 256
@@ -230,7 +237,7 @@ class ComfyRunner:
         print(f"ComfyUI loaded {Path(CHECKPOINT).name} for {device}.", flush=True)
 
     def generate(self, image, on_text=None, on_rewind=None, max_tokens=30000, repair=True, negative=None,
-                 on_status=None, finish=None):
+                 on_status=None, finish=None, candidates=1):
         """Draw the image greedily, then repair what the drawing still misses.
 
         on_text receives each new piece of SVG text. on_rewind(length) means
@@ -238,7 +245,9 @@ class ComfyRunner:
         the same image with the part that matters greyed out, decoding is
         steered towards what that part shows (contrastive region guidance).
         on_status receives progress messages during the repair, and setting
-        the `finish` event ends the repair early with the drawing so far."""
+        the `finish` event ends the repair early with the drawing so far.
+        With `candidates` above 1, that many drawings are made and the one
+        closest to the image is repaired."""
         import comfy.model_management
         import comfy.ops
         import numpy as np
@@ -267,9 +276,14 @@ class ComfyRunner:
                 if negative is not None:
                     masked = [item for item, _ in next(iter(prompt(negative).values()))[0]]
                     session = _Contrast(session, _Session(model, clip.tokenizer.tok, masked, device, fast))
-                # Finishing early only cuts close-ups short, never the drawing itself.
-                body, streamed, stop, kept_length = self._draw(session, on_text, on_rewind, max_tokens,
-                                                               None if repair else finish)
+                if candidates > 1 and negative is None and _can_render():
+                    body, streamed, stop, kept_length = self._best_of(
+                        session, image, min(candidates, MAX_CANDIDATES), on_text, on_rewind, on_status, finish,
+                        max_tokens)
+                else:
+                    # Finishing early only cuts close-ups short, never the drawing itself.
+                    body, streamed, stop, kept_length = self._draw(session, on_text, on_rewind, max_tokens,
+                                                                   None if repair else finish)
                 session.temperature = 0.0
                 drawn = monotonic()
                 print(f"ComfyUI drew {len(session.tokens)} tokens in {drawn - started:.2f}s{stop}.", flush=True)
@@ -288,6 +302,54 @@ class ComfyRunner:
         if repair:
             print(f"Finished in {monotonic() - started:.2f}s.", flush=True)
         return text
+
+    def _best_of(self, session, image, count, on_text, on_rewind, on_status, finish, max_tokens):
+        """Draw up to `count` candidates from the same prefill and keep the
+        one closest to the image, as _draw returns it.
+
+        The first is greedy, the others are sampled, each with its own seed.
+        After the Best-of-N reranking of filliptm/ComfyUI-FL-UnlimitedSVG
+        and NidAll/ComfyUI-Unlimited-SVG; the score is the repair's own.
+        Finishing early skips the candidates not yet started."""
+        import pick
+        from convert import ConversionError, extract_svg
+
+        prompt = session.mark()
+        best = None
+        for number in range(count):
+            if number:
+                if finish is not None and finish.is_set():
+                    break
+                session.rewind(prompt)
+                session.seed, session.generator = number, None
+                if on_rewind is not None:
+                    on_rewind(0)
+            if on_status is not None:
+                on_status(f"Drawing candidate {number + 1} of {count}; the closest to your image is kept.")
+            result = self._draw(session, on_text, on_rewind, max_tokens,
+                                temperature=CANDIDATE_TEMPERATURE if number else 0.0)
+            score = pick.FAILED
+            if result[0] is not None:
+                try:
+                    score = pick.score(image, extract_svg(result[0] + "\n</svg>"))
+                except ConversionError:
+                    pass
+            print(f"Candidate {number + 1} of {count}: {len(session.tokens)} tokens, "
+                  f"difference {score:.3f}{result[2]}.", flush=True)
+            if best is None or score < best[0]:
+                best = score, number, result
+        _, number, result = best
+        body = result[0]
+        if number == count - 1 or body is None:
+            return result
+        # Feed the chosen drawing back, so the repair continues from it.
+        session.rewind(prompt)
+        session.feed_long(body)
+        if on_rewind is not None:
+            on_rewind(0)
+        if on_text is not None:
+            on_text(body)
+        return body, body, result[2], len(body)
 
     def _fast(self, model, device):
         """A fast decoder factory for sessions, or None for the node's PyTorch path."""
@@ -348,7 +410,7 @@ class ComfyRunner:
         except ConversionError:
             return None
 
-    def _draw(self, session, on_text, on_rewind, max_tokens, finish=None):
+    def _draw(self, session, on_text, on_rewind, max_tokens, finish=None, temperature=0.0):
         """Greedy decoding up to the model's closing </svg>.
 
         Returns the text up to the last finished top-level element (the session
@@ -360,7 +422,8 @@ class ComfyRunner:
         repetition. Inside a group, the group is closed there and drawing
         goes on greedily with the next part; at the top level, a short
         stretch is sampled at Baidu's recommended photo temperature to get
-        past it. Clean artwork never repeats, so it stays fully greedy."""
+        past it. Clean artwork never repeats, so it stays fully greedy.
+        With a `temperature`, the whole drawing is sampled at it instead."""
         from collections import deque
         from tokenizers.decoders import DecodeStream
 
@@ -378,6 +441,7 @@ class ComfyRunner:
         escapes = 0
         quiet_until = 0
         greedy_from = 0
+        session.temperature = temperature
         stop = ""
         while True:
             if len(session.tokens) >= max_tokens:
@@ -414,10 +478,10 @@ class ComfyRunner:
             if guard is not None:
                 token_ends.append((session.light_mark(), len(streamed)))
             count = len(session.tokens)
-            if session.temperature > 0 and count >= greedy_from:
+            if session.temperature != temperature and count >= greedy_from:
                 # Sampling only has to get past the repeated spot; the rest of
                 # the picture follows the model's most likely path again.
-                session.temperature = 0.0
+                session.temperature = temperature
             if count % LOOP_CHECK_EVERY or count < quiet_until:
                 continue
             if not (repeating(session.tokens) or repeating_shape(streamed[-SHAPE_WINDOW * 3:])):
@@ -458,7 +522,7 @@ class ComfyRunner:
                 boundaries.append((session.light_mark(), len(streamed), tuple(depth.open)))
                 how = f"closed its <{closer[2:-2]}> group"
             else:
-                session.temperature = ESCAPE_TEMPERATURE
+                session.temperature = max(ESCAPE_TEMPERATURE, temperature)
                 greedy_from = len(session.tokens) + ESCAPE_TOKENS
                 how = "continued with sampling"
             print(f"Repeating itself after {count} tokens; rewound {rewound} tokens and {how} "
@@ -616,8 +680,10 @@ class _Session:
         self.state = model.net.model.init_state(self.limit + 1, device=device, dtype=self.dtype)
         self.tokens = []
         self.temperature = 0.0
+        self.seed = 0
         self.generator = None
-        # Tokens decoded ahead: [tokens, logits after each, first position, taken].
+        # Tokens decoded ahead: [tokens, logits after each, first position,
+        # taken, temperature].
         self._ahead = None
         self._logits = self._forward(model._build_embeds(items, device, self.dtype))
         self.fast = fast(self.state) if fast is not None else None
@@ -625,7 +691,7 @@ class _Session:
     @property
     def logits(self):
         if self._ahead is not None and self._logits is None:
-            _, history, _, taken = self._ahead
+            history, taken = self._ahead[1], self._ahead[3]
             self._logits = history[taken - 1].clone()
         return self._logits
 
@@ -714,19 +780,33 @@ class _Session:
     def feed_text(self, text):
         self.feed(self.tok.encode(text, add_special_tokens=False).ids)
 
+    def feed_long(self, text):
+        """feed_text for a whole drawing, in chunks of FEED_CHUNK tokens."""
+        ids = self.tok.encode(text, add_special_tokens=False).ids
+        for start in range(0, len(ids), FEED_CHUNK):
+            self.feed(ids[start:start + FEED_CHUNK])
+
+    def _random(self):
+        """The sampling generator; the seed keeps sampled drawings reproducible."""
+        import torch
+        if self.generator is None:
+            self.generator = torch.Generator(device=self.device).manual_seed(self.seed)
+        return self.generator
+
     def _decode_ahead(self):
-        """Decode MULTI greedy tokens ahead on the GPU; False if it cannot."""
+        """Decode MULTI tokens ahead on the GPU; False if it cannot."""
         import fast_decode
         if self.fast is None or not self.room(fast_decode.MULTI):
             return False
         self._settle()
-        position = self.state["pos"]
+        position, temperature = self.state["pos"], self.temperature
+        generator = self._random() if temperature > 0 else None
         self._reserve(fast_decode.MULTI)
-        result = self._fast_call(lambda: self.fast.run(self.logits, position))
+        result = self._fast_call(lambda: self.fast.run(self.logits, position, temperature, generator))
         if result is None:
             return False
         tokens, history = result
-        self._ahead = [tokens, history, position, 0]
+        self._ahead = [tokens, history, position, 0, temperature]
         return True
 
     def step(self):
@@ -735,26 +815,27 @@ class _Session:
         Greedy unless `temperature` was raised to escape a repetition; the
         fixed seed keeps such drawings reproducible."""
         import torch
-        if self.temperature > 0:
-            if self.generator is None:
-                self.generator = torch.Generator(device=self.device).manual_seed(0)
-            probs = torch.softmax(self.logits / self.temperature, dim=-1)
-            token = int(torch.multinomial(probs, 1, generator=self.generator))
-        else:
+        ahead = self._ahead
+        if ahead is not None and ahead[4] != self.temperature:
+            self._settle()
+            ahead = None
+        if (ahead is None or ahead[3] == len(ahead[0])) and self._decode_ahead():
             ahead = self._ahead
-            if (ahead is None or ahead[3] == len(ahead[0])) and self._decode_ahead():
-                ahead = self._ahead
-            if ahead is not None and ahead[3] < len(ahead[0]):
-                tokens, _, position, taken = ahead
-                token = tokens[taken]
-                if token == EOS_TOKEN or not self.room(1):
-                    self._settle()
-                    return None
-                ahead[3] = taken + 1
-                self._logits = None
-                self.state["pos"] = position + taken + 1
-                self.tokens.append(token)
-                return token
+        if ahead is not None and ahead[3] < len(ahead[0]):
+            tokens, _, position, taken, _ = ahead
+            token = tokens[taken]
+            if token == EOS_TOKEN or not self.room(1):
+                self._settle()
+                return None
+            ahead[3] = taken + 1
+            self._logits = None
+            self.state["pos"] = position + taken + 1
+            self.tokens.append(token)
+            return token
+        if self.temperature > 0:
+            probs = torch.softmax(self.logits / self.temperature, dim=-1)
+            token = int(torch.multinomial(probs, 1, generator=self._random()))
+        else:
             token = int(self.logits.argmax())
         if token == EOS_TOKEN or not self.room(1):
             return None

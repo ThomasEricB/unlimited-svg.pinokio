@@ -275,6 +275,30 @@ h1 {
   display: flex;
   gap: 14px;
 }
+.tries {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.tries[hidden] {
+  display: none;
+}
+.tries select {
+  font: inherit;
+  color: #303e37;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid #b6c0b8;
+  border-radius: 6px;
+  background: #fff;
+}
+.tries select:disabled {
+  color: #69736d;
+  border-color: #d7dcd7;
+  background: transparent;
+}
 .primary {
   background: var(--blue);
   border: 1px solid var(--blue);

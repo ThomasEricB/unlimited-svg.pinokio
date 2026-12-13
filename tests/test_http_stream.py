@@ -24,6 +24,7 @@ class StreamTests(unittest.TestCase):
         cls.server = importlib.util.module_from_spec(spec)
         with patch.object(Converter, "__init__", return_value=None):
             spec.loader.exec_module(cls.server)
+        cls.server.converter.kind = "comfy"
         image = BytesIO()
         Image.new("RGB", (1, 1)).save(image, format="PNG")
         cls.png = image.getvalue()
@@ -38,10 +39,10 @@ class StreamTests(unittest.TestCase):
         cls.httpd.server_close()
         cls.server.worker.shutdown()
 
-    def post(self):
+    def post(self, query=""):
         conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
         self.addCleanup(conn.close)
-        conn.request("POST", "/api/convert", body=self.png, headers={
+        conn.request("POST", "/api/convert" + query, body=self.png, headers={
             "Content-Type": "image/png", "Accept": "application/x-ndjson",
         })
         return conn.getresponse()
@@ -50,7 +51,7 @@ class StreamTests(unittest.TestCase):
         finish = threading.Event()
         svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="7"/></svg>'
 
-        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             on_text('<svg xmlns="http://www.w3.org/2000/svg">\n')
             if not finish.wait(5):
                 raise AssertionError("Preview was buffered")
@@ -67,8 +68,25 @@ class StreamTests(unittest.TestCase):
                 finish.set()
             self.assertEqual(json.loads(response.read()), {"svg": svg})
 
+    def test_candidates_reach_the_converter_within_its_limit(self):
+        seen = []
+
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
+            seen.append(candidates)
+            return b"<svg/>"
+
+        with patch.object(self.server.converter, "generate", side_effect=generate):
+            response = self.post("?candidates=3")
+            self.assertEqual(json.loads(response.read()), {"svg": "<svg/>"})
+            self.assertEqual(seen, [3])
+            for query in ("?candidates=9", "?candidates=0", "?candidates=two"):
+                with self.subTest(query=query):
+                    response = self.post(query)
+                    self.assertEqual(response.status, 400)
+                    self.assertIn("candidates", json.loads(response.read())["error"])
+
     def test_generation_error_is_a_terminal_record(self):
-        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             on_text("<svg>")
             raise ConversionError("Incomplete drawing")
 
@@ -79,7 +97,7 @@ class StreamTests(unittest.TestCase):
     def test_rewind_reaches_client_in_order(self):
         svg = '<svg xmlns="http://www.w3.org/2000/svg"/>'
 
-        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             on_text("<svg>")
             on_text("</svg")
             on_rewind(5)
@@ -95,7 +113,7 @@ class StreamTests(unittest.TestCase):
         svg = '<svg xmlns="http://www.w3.org/2000/svg"/>'
         started = threading.Event()
 
-        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             on_status("Repair round 1")
             started.set()
             if not finish_event.wait(5):
@@ -128,7 +146,7 @@ class StreamTests(unittest.TestCase):
                     raise AssertionError("Test did not release the writer")
             record(handler, **fields)
 
-        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             on_text(chunks[0])
             if not writing.wait(5):
                 raise AssertionError("Initial preview never reached the writer")
@@ -155,7 +173,7 @@ class StreamTests(unittest.TestCase):
         cleaned_up = threading.Event()
         svg = "<svg/>"
 
-        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None):
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             if cleaned_up.is_set():
                 return svg.encode()
             deadline = time.monotonic() + 5

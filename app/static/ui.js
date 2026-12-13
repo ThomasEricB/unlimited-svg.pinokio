@@ -10,6 +10,7 @@ const convert = byId("convert");
 const download = byId("download");
 const finish = byId("finish");
 const statusLine = byId("status");
+const tries = byId("tries");
 let sourceFile = null;
 let sourceUrl = "";
 let resultUrl = "";
@@ -26,7 +27,7 @@ function status(message, error = false) {
 function controls() {
   convert.disabled = !sourceFile || converting || pendingImage;
   download.disabled = !resultUrl || converting || pendingImage;
-  pick.disabled = replace.disabled = converting;
+  pick.disabled = replace.disabled = tries.disabled = converting;
 }
 
 function clearResult() {
@@ -219,7 +220,8 @@ convert.onclick = async () => {
   status("Converting locally. Detailed images can take a few minutes.");
   const start = performance.now();
   try {
-    const response = await fetch("/api/convert", {
+    const query = tries.value > 1 ? `?candidates=${tries.value}` : "";
+    const response = await fetch("/api/convert" + query, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream", Accept: "application/x-ndjson" },
       body: sourceFile,
@@ -280,5 +282,8 @@ fetch("/api/status")
   .then((r) => r.json())
   .then((info) => {
     byId("engine").textContent = info.backend === "mlx" ? "Apple MLX · 8-bit" : `NVIDIA CUDA · ${info.backend.toUpperCase()}`;
+    // Several drawings, keeping the closest: only where the backend can.
+    for (let count = 1; count <= (info.max_candidates || 1); count++) tries.add(new Option(count, count));
+    byId("tries-field").hidden = !(info.max_candidates > 1);
   })
   .catch(() => status("Could not reach the local app. Check the Pinokio terminal.", true));

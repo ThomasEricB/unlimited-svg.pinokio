@@ -288,23 +288,33 @@ class Converter:
         self.model = None
         self.processor = None
 
-    def generate(self, image, on_text=None, on_rewind=None, on_status=None, finish=None):
+    @property
+    def max_candidates(self):
+        """How many drawings a conversion may choose from on this backend."""
+        if self.kind == "comfy":
+            from comfy_runner import MAX_CANDIDATES
+            return MAX_CANDIDATES
+        return 1
+
+    def generate(self, image, on_text=None, on_rewind=None, on_status=None, finish=None, candidates=1):
         """Return the SVG bytes. on_rewind(length) takes back streamed text after length
         characters; on_status gets repair progress, and setting `finish` ends the repair early.
+        With `candidates` above 1 (ComfyUI only), the closest of that many drawings is kept.
 
         Clip paths are applied to the shapes' geometry where possible, so
         viewers without clip-path support (Qt's, in KDE) show the same
         drawing as browsers."""
         import flatten
-        return flatten.flatten(self._drawing(image, on_text, on_rewind, on_status, finish))
+        return flatten.flatten(self._drawing(image, on_text, on_rewind, on_status, finish, candidates))
 
-    def _drawing(self, image, on_text, on_rewind, on_status, finish):
+    def _drawing(self, image, on_text, on_rewind, on_status, finish, candidates=1):
         if self.kind == "comfy":
             if self.model is None:
                 from comfy_runner import ComfyRunner
                 self.model = ComfyRunner(self.directory)
             import pick
-            svg = extract_svg(self.model.generate(image, on_text, on_rewind, on_status=on_status, finish=finish))
+            svg = extract_svg(self.model.generate(image, on_text, on_rewind, on_status=on_status, finish=finish,
+                                                  candidates=candidates))
             return pick.crop_to_aspect(svg, *image.size)
 
         if self.kind == "gguf":
