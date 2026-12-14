@@ -313,6 +313,14 @@ class Converter:
         viewers without clip-path support (Qt's, in KDE) show the same
         drawing as browsers."""
         import flatten
+        shown = on_status
+
+        def on_status(message):
+            # Every step the app reports is also in the terminal.
+            print(f"[status] {message}", flush=True)
+            if shown is not None:
+                shown(message)
+
         return flatten.flatten(self._drawing(image, on_text, on_rewind, on_status, finish, candidates))
 
     def _drawing(self, image, on_text, on_rewind, on_status, finish, candidates=1):
