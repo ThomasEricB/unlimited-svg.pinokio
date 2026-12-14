@@ -31,10 +31,32 @@ EOS_TOKEN = 1
 # Tokens a traced fill value or path may take.
 FILL_TOKENS = 24
 TRACE_TOKENS = 800
-# Tokens a zoomed drawing may take, and the overlap (intersection over
-# union) with a close-up that brought nothing at which one is not drawn again.
-ZOOM_TOKENS = 8000
+# The overlap (intersection over union) with a close-up that brought
+# nothing at which one is not drawn again.
 ZOOM_SIMILAR = 0.6
+# A drawing has no token limit of its own; only the model's context ends it.
+# When the context is full, a fresh context gets the image again, the
+# drawing's head and <defs>, and its last CONTINUE_TAIL characters of
+# finished shapes, and the model goes on drawing from there. It stops when
+# the model closes the SVG, or after a continuation adds less than
+# CONTINUE_LEAST characters.
+CONTINUE_TAIL = 12000
+CONTINUE_LEAST = 200
+CONTEXT_FULL = " (stopped: context full)"
+# The model plans a drawing as shapes in its <defs>, then draws them. After
+# thousands of tokens of one dense part, such as hair hatched stroke by
+# stroke, it copies what it wrote last instead of its plan: a group it names
+# "scarf" gets the hair's shapes. After REFRESH_TOKENS in one context, while
+# planned shapes are still undrawn, drawing goes on in a fresh context with
+# the <defs> and only the last REFRESH_TAIL characters of the drawing.
+REFRESH_TOKENS = 6000
+# A plan in <defs> takes the model 2,000 to 3,000 tokens. One still open
+# after DEFS_RUNAWAY tokens is not a plan but a loop of definitions, which
+# can fill the whole context before anything is drawn: it is closed at the
+# next finished tag, and the model draws with what it planned.
+DEFS_RUNAWAY = 4000
+REFRESH_TAIL = 4000
+CONTEXT_REFRESH = " (refreshed: planned shapes still undrawn)"
 # Detail levels of the repair, coarse to fine: the per-pixel difference that
 # counts as wrong and the smallest area worth repairing (share of the image).
 REFINE_LEVELS = ((0.2, 0.002), (0.14, 0.001), (0.1, 0.0006), (0.07, 0.0004))
@@ -71,10 +93,21 @@ LOOP_CHECK_EVERY = 100
 SHAPE_WINDOW = 6000
 SHAPE_PERIOD = 300
 NUMBER = re.compile(r"\d+(?:\.\d+)?|\.\d+")
-# Repetition escapes per drawing, the sampling temperature after one (Baidu
+# A shape repeated with only its numbers changing is hatching, stripes or a
+# row of dots, real drawing, unless its numbers run off the canvas: past
+# DRIFT_LIMIT user units the model is stepping a stripe into nowhere.
+DRIFT_LIMIT = 4096
+# Tokens between progress lines in the terminal.
+PROGRESS_EVERY = 2000
+# Tokens before a loop's restart that its rule matches on.
+LOOP_CONTEXT = 12
+# A loop back within this many tokens of the last escape was not escaped:
+# the model only changed a token and went round again. Then the group it is
+# in is closed, or at the top level a stretch is sampled.
+ESCALATE_WITHIN = 2000
+# The sampling temperature after a drift escape at the top level (Baidu
 # recommends 0.5-0.8 for photos), and how many finished elements to remember
 # as rewind points.
-LOOP_ESCAPES = 3
 ESCAPE_TEMPERATURE = 0.6
 # Best of several drawings: the first is greedy, the others are sampled at
 # this temperature (Baidu's photo setting) from the same image prefill.
@@ -130,6 +163,29 @@ def repeating_shape(text, window=SHAPE_WINDOW, longest=SHAPE_PERIOD):
     if len(tail) < window:
         return False
     return any(tail[:-period] == tail[period:] for period in range(4, longest + 1))
+
+
+def loop_start(history, window=LOOP_WINDOW):
+    """(start, period) of the exact repetition the history ends with: tokens
+    from `start` on repeat with `period`. None if it does not end in one."""
+    if len(history) < window:
+        return None
+    tail = history[-window:]
+    period = next((p for p in range(1, window // 3 + 1) if tail[:-p] == tail[p:]), None)
+    if period is None:
+        return None
+    start = len(history) - window
+    while start > 0 and history[start - 1] == history[start - 1 + period]:
+        start -= 1
+    return start, period
+
+
+def drifting(text, window=SHAPE_WINDOW):
+    """True when the text repeats one shape with its numbers running off the canvas."""
+    if not repeating_shape(text, window):
+        return False
+    numbers = [float(n) for n in NUMBER.findall(text[-window:])]
+    return bool(numbers) and max(numbers) > DRIFT_LIMIT
 
 
 def checkout(parent, repo, revision):
@@ -236,8 +292,8 @@ class ComfyRunner:
             raise RuntimeError(f"ComfyUI selected {self.clip.patcher.load_device} instead of {device}.")
         print(f"ComfyUI loaded {Path(CHECKPOINT).name} for {device}.", flush=True)
 
-    def generate(self, image, on_text=None, on_rewind=None, max_tokens=30000, repair=True, negative=None,
-                 on_status=None, finish=None, candidates=1):
+    def generate(self, image, on_text=None, on_rewind=None, max_tokens=None, repair=True, negative=None,
+                 on_status=None, finish=None, candidates=1, sample=0):
         """Draw the image greedily, then repair what the drawing still misses.
 
         on_text receives each new piece of SVG text. on_rewind(length) means
@@ -247,7 +303,8 @@ class ComfyRunner:
         on_status receives progress messages during the repair, and setting
         the `finish` event ends the repair early with the drawing so far.
         With `candidates` above 1, that many drawings are made and the one
-        closest to the image is repaired."""
+        closest to the image is repaired. A `sample` above 0 draws once,
+        sampled with that seed, instead of greedily."""
         import comfy.model_management
         import comfy.ops
         import numpy as np
@@ -281,9 +338,14 @@ class ComfyRunner:
                         session, image, min(candidates, MAX_CANDIDATES), on_text, on_rewind, on_status, finish,
                         max_tokens)
                 else:
+                    if on_status is not None and repair:
+                        on_status("Drawing the whole image.")
+                    if sample:
+                        session.seed, session.generator = sample, None
                     # Finishing early only cuts close-ups short, never the drawing itself.
-                    body, streamed, stop, kept_length = self._draw(session, on_text, on_rewind, max_tokens,
-                                                                   None if repair else finish)
+                    body, streamed, stop, kept_length = self._draw(
+                        session, on_text, on_rewind, max_tokens, None if repair else finish,
+                        temperature=CANDIDATE_TEMPERATURE if sample else 0.0)
                 session.temperature = 0.0
                 drawn = monotonic()
                 print(f"ComfyUI drew {len(session.tokens)} tokens in {drawn - started:.2f}s{stop}.", flush=True)
@@ -293,9 +355,73 @@ class ComfyRunner:
                     on_rewind(kept_length)
                 if on_text is not None and len(body) > kept_length:
                     on_text(body[kept_length:])
+                continued = 0
+                seen = set()
+                progress = _Progress(image) if stop in (CONTEXT_FULL, CONTEXT_REFRESH) and _can_render() else None
+                if progress is not None:
+                    progress.better(body)
+                while stop in (CONTEXT_FULL, CONTEXT_REFRESH) and \
+                        not (finish is not None and finish.is_set() and not repair):
+                    # The context is full, or the model is about to lose its
+                    # plan, not the drawing finished: go on in a fresh one.
+                    refreshing = stop == CONTEXT_REFRESH
+                    prefix = _continuation_prefix(body, REFRESH_TAIL if refreshing else CONTINUE_TAIL)
+                    drawn = set(USED_SHAPE.findall(body[max(0, body.find("</defs>")):]))
+                    if prefix in seen:
+                        # Greedy decoding would write the same again.
+                        break
+                    seen.add(prefix)
+                    session = _Session(model, clip.tokenizer.tok, items, device, fast)
+                    try:
+                        session.feed_long(prefix)
+                    except _OutOfContext:
+                        break
+                    base = len(body)
+                    more, streamed, stop, kept_length = self._draw(
+                        session, on_text,
+                        None if on_rewind is None else (lambda length, base=base: on_rewind(base + length)),
+                        max_tokens, None if repair else finish, prefix=prefix, drawn=drawn)
+                    added = more[len(prefix):] if more is not None else ""
+                    if on_rewind is not None and len(streamed) > kept_length:
+                        on_rewind(base + kept_length - len(prefix))
+                    if on_text is not None and len(more or "") > kept_length:
+                        on_text(more[kept_length:])
+                    continued += 1
+                    print(f"Continued in a fresh context ({continued}{', to keep the plan in view' if refreshing else ''}): "
+                          f"{len(session.tokens)} tokens, {len(added)} characters added{stop}.", flush=True)
+                    if len(added) < CONTINUE_LEAST or (progress is not None and not progress.better(body + added)):
+                        # Nothing more to draw, or more that does not help:
+                        # the drawing ends as it was.
+                        if on_rewind is not None:
+                            on_rewind(base)
+                        print("The continuation did not improve the drawing; ending it there.", flush=True)
+                        break
+                    body += added
+                if negative is None and _can_render():
+                    # A contrasted close-up has no single session to go on in.
+                    body = self._complete_plan(session, image, body, on_text, on_status)
                 if repair and _can_render():
+                    mended = _mended(body)
+                    if mended is None:
+                        print("The drawing is not valid SVG even after mending; skipping the repair.", flush=True)
+                        repair = False
+                    elif mended != body:
+                        # Later steps render and edit the text: give them valid SVG.
+                        print("Mended the drawing's XML before repairing it.", flush=True)
+                        body = mended
+                        if on_rewind is not None and on_text is not None:
+                            on_rewind(0)
+                            on_text(body)
+                if repair and _can_render():
+                    # Gradient pass on the whole drawing before it is patched.
+                    body = self._gradients(image, body, on_text, on_status, on_rewind, "Fitting gradient fills",
+                                           "usvg-grad-pass")
+                    body = self._patch(image, body, on_text, on_status, finish, on_rewind)
                     zoom = partial(self._zoom, finish=finish)
                     body = _Repair(session, image, body, on_text, zoom, on_status, finish, on_rewind).run()
+                    # Gradient repair: last, over the whole drawing, no grid.
+                    body = self._gradients(image, body, on_text, on_status, on_rewind,
+                                           "Repairing gradient fills over the whole drawing", "usvg-grad-repair")
         text = body + ("" if body.endswith("\n") else "\n") + "</svg>"
         if on_text is not None:
             on_text(text[len(body):])
@@ -393,7 +519,126 @@ class ComfyRunner:
               flush=True)
         return result
 
-    def _zoom(self, crop, negative=None, finish=None, on_text=None, on_rewind=None):
+    def _complete_plan(self, session, image, body, on_text, on_status):
+        """Draw the shapes the drawing planned in its <defs> but never drew,
+        on top, each only if it brings the drawing closer to the image.
+
+        The app writes `<use href="#face"` and the model finishes the tag:
+        its fill, stroke or hatch, from the paints its plan defines."""
+        undrawn = _undrawn(body)
+        if not undrawn:
+            return body
+        if on_status is not None:
+            on_status(f"Drawing {len(undrawn)} planned part(s) the drawing left out.")
+        progress = _Progress(image)
+        progress.better(body)
+        opening = ("" if body.endswith("\n") else "\n") + "  "
+        for name in undrawn:
+            start = f'{opening}<use href="#{name}"'
+            mark = session.mark()
+            try:
+                session.feed_text(start)
+                rest = session.continue_until(_path_end, TRACE_TOKENS)
+            except _OutOfContext:
+                session.rewind(mark)
+                break
+            if rest is None:
+                session.rewind(mark)
+                print(f"  planned #{name}: the model did not finish it.", flush=True)
+                continue
+            piece = start + rest[:rest.index("/>") + 2] + "\n"
+            before = progress.best
+            if progress.better(body + piece):
+                session.rewind(mark)
+                try:
+                    session.feed_text(piece)
+                except _OutOfContext:
+                    pass
+                body += piece
+                if on_text is not None:
+                    on_text(piece)
+                print(f"  planned #{name}: drawn ({before:.3f} -> {progress.best:.3f}).", flush=True)
+            else:
+                session.rewind(mark)
+                print(f"  planned #{name}: left out, it did not bring the drawing closer.", flush=True)
+        return body
+
+    @staticmethod
+    def _gradients(image, body, on_text, on_status, on_rewind, message, tag):
+        """The drawing with its fills fitted to the image's colours, flat or
+        as linear gradients (see gradient.py); shown again when it changed."""
+        import gradient
+        if on_status is not None:
+            on_status(message + ".")
+        complete = body + ("" if body.endswith("\n") else "\n") + "</svg>"
+        fitted, changed = gradient.fit(complete, image, log=lambda line: print(line, flush=True),
+                                       tag=tag)
+        if not changed:
+            return body
+        body = fitted[:fitted.rindex("</svg>")]
+        if on_rewind is not None and on_text is not None:
+            on_rewind(0)
+            on_text(body)
+        return body
+
+    def _patch(self, image, body, on_text, on_status, finish, on_rewind=None):
+        """Lay tiles and missing features, each drawn on its own, over the
+        drawing where they bring it closer to the image (see patch.py)."""
+        import numpy as np
+        import patch
+        import pick
+
+        started = monotonic()
+
+        def kept(piece):
+            if on_text is not None:
+                on_text(piece)
+
+        def draw(crop, attempt, part):
+            # Shown at its place in the preview while it is drawn, cut to the
+            # cell or feature it is for, and taken back afterwards.
+            body_now = patcher.body
+            cell = part.region if not isinstance(part.region, np.ndarray) else part.window
+            x0, y0, _ = pick.user_point(body_now, image, cell[0], cell[1])
+            x1, y1, _ = pick.user_point(body_now, image, cell[2], cell[3])
+            show, take_back, end = _streamed_at(body_now, on_text, on_rewind,
+                                                pick.placement(body_now, image, part.window), (x0, y0, x1, y1))
+            message = f"Drawing {part.label} on its own" + (f", try {attempt + 1}" if attempt else "") + "."
+            if on_status is not None:
+                on_status(message)
+            else:
+                print(message, flush=True)
+            try:
+                return self._zoom(crop, finish=finish, sample=attempt, on_text=show, on_rewind=take_back)
+            finally:
+                end()
+
+        patcher = patch.Patcher(image, body, draw, on_status, finish,
+                                log=lambda message: print(message, flush=True), on_piece=kept)
+        if patcher.error is None:
+            print("Could not render the drawing to compare it; skipping the patches.", flush=True)
+            return body
+        first = float(patcher.error.mean())
+        try:
+            patcher.run_tiles()
+            patcher.run_features()
+            # Then the whole image, with no grid: its line style as one, and
+            # whatever is still missing once that changed.
+            if patcher.run_whole():
+                patcher.run_features()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            print("The patch step failed; keeping the drawing so far.", flush=True)
+        print(f"Patched {patcher.kept} of {patcher.count} part(s) in {monotonic() - started:.1f}s: "
+              f"detail difference {first:.3f} -> {float(patcher.error.mean()):.3f}.", flush=True)
+        if patcher.restyled and on_text is not None and on_rewind is not None:
+            # The whole text changed: show it again from the start.
+            on_rewind(0)
+            on_text(patcher.body)
+        return patcher.body
+
+    def _zoom(self, crop, negative=None, finish=None, on_text=None, on_rewind=None, candidates=1, sample=0):
         """Draw a crop of the source on its own canvas, without repairs; the SVG text or None.
 
         A small crop is upscaled first, as a small image is: otherwise the
@@ -404,13 +649,13 @@ class ComfyRunner:
         if negative is not None:
             negative = self._upscaled(negative)
         try:
-            text = self.generate(crop, on_text, on_rewind, max_tokens=ZOOM_TOKENS, repair=False,
-                                 negative=negative, finish=finish)
+            text = self.generate(crop, on_text, on_rewind, repair=False,
+                                 negative=negative, finish=finish, candidates=candidates, sample=sample)
             return extract_svg(text).decode("utf-8")
         except ConversionError:
             return None
 
-    def _draw(self, session, on_text, on_rewind, max_tokens, finish=None, temperature=0.0):
+    def _draw(self, session, on_text, on_rewind, max_tokens, finish=None, temperature=0.0, prefix="", drawn=()):
         """Greedy decoding up to the model's closing </svg>.
 
         Returns the text up to the last finished top-level element (the session
@@ -423,13 +668,26 @@ class ComfyRunner:
         goes on greedily with the next part; at the top level, a short
         stretch is sampled at Baidu's recommended photo temperature to get
         past it. Clean artwork never repeats, so it stays fully greedy.
-        With a `temperature`, the whole drawing is sampled at it instead."""
+        With a `temperature`, the whole drawing is sampled at it instead.
+
+        With a `prefix`, the session has already been fed that text (the
+        start of a drawing continued in a fresh context): drawing goes on
+        after it, the returned texts include it, and on_text and on_rewind
+        see only what comes after it, at lengths counted without it.
+        max_tokens None means no limit but the model's context. `drawn` are
+        planned shapes drawn before the prefix. After REFRESH_TOKENS, while
+        planned shapes are undrawn, drawing stops at the next finished tag
+        with CONTEXT_REFRESH, for the caller to go on in a fresh context."""
         from collections import deque
         from tokenizers.decoders import DecodeStream
 
         decoder = DecodeStream(skip_special_tokens=True)
         depth = _Depth()
-        streamed = ""
+        depth.feed(prefix)
+        streamed = prefix
+        if on_rewind is not None and prefix:
+            shown_rewind = on_rewind
+            on_rewind = lambda length: shown_rewind(max(0, length - len(prefix)))  # noqa: E731
         # Points just after a tag, at any depth: (position mark, text length,
         # open tags). Points inside groups matter: models often wrap the whole
         # picture in one <g>, and a rewind to the last top-level point would
@@ -437,14 +695,26 @@ class ComfyRunner:
         boundaries = deque(maxlen=BOUNDARY_HISTORY)
         # Points after each recent token, (mark, text length), for the guard.
         token_ends = deque(maxlen=BOUNDARY_HISTORY)
-        guard = _DefsGuard() if isinstance(session, _Session) else None
+        guard = _DefsGuard(drawn) if isinstance(session, _Session) else None
+        refresh = False
+        defs_from = None
+        if guard is not None:
+            guard.checked = len(prefix)
+        # Text length after each token drawn here, for cutting an exact loop
+        # down to one copy, and the tokens banned at each cut so far.
+        first = len(session.tokens)
+        text_at = []
+        banned = {}
+        last_loop = None
+        if prefix:
+            boundaries.append((session.light_mark(), len(streamed), tuple(depth.open)))
         escapes = 0
         quiet_until = 0
         greedy_from = 0
         session.temperature = temperature
         stop = ""
         while True:
-            if len(session.tokens) >= max_tokens:
+            if max_tokens is not None and len(session.tokens) >= max_tokens:
                 stop = " (stopped: token limit)"
                 break
             if finish is not None and finish.is_set() and len(session.tokens) % 64 == 0:
@@ -452,6 +722,8 @@ class ComfyRunner:
                 break
             token = session.step()
             if token is None:
+                if not session.room(1):
+                    stop = CONTEXT_FULL
                 break
             fragment = decoder.step(session.tok, token)
             if fragment:
@@ -465,6 +737,29 @@ class ComfyRunner:
                     break
                 if clean:
                     boundaries.append((session.light_mark(), len(streamed), tuple(depth.open)))
+                    if refresh:
+                        stop = CONTEXT_REFRESH
+                        break
+                    if "defs" in depth.open:
+                        if defs_from is None:
+                            defs_from = len(session.tokens)
+                        elif len(session.tokens) - defs_from >= DEFS_RUNAWAY:
+                            # Close the plan and whatever is open inside it.
+                            index = depth.open.index("defs")
+                            closer = "".join(f"</{tag}>" for tag in reversed(depth.open[index:])) + "\n"
+                            try:
+                                session.feed_text(closer)
+                            except _OutOfContext:
+                                stop = CONTEXT_FULL
+                                break
+                            streamed += closer
+                            if on_text is not None:
+                                on_text(closer)
+                            depth.feed(closer)
+                            boundaries.append((session.light_mark(), len(streamed), tuple(depth.open)))
+                            defs_from = None
+                            print(f"The plan in <defs> ran past {DEFS_RUNAWAY} tokens; closed it and went on "
+                                  "to drawing.", flush=True)
                 if guard is not None and ('"' in fragment or ")" in fragment):
                     fixed = guard.repair(session, streamed, token_ends, boundaries)
                     if fixed is not None:
@@ -477,20 +772,100 @@ class ComfyRunner:
                         decoder = DecodeStream(skip_special_tokens=True)
             if guard is not None:
                 token_ends.append((session.light_mark(), len(streamed)))
+            del text_at[max(0, len(session.tokens) - first - 1):]
+            text_at.extend([len(streamed)] * (len(session.tokens) - first - len(text_at)))
             count = len(session.tokens)
+            if count % PROGRESS_EVERY == 0:
+                print(f"  {count - first} tokens drawn.", flush=True)
+            if count % LOOP_CHECK_EVERY == 0 and not refresh and count - first >= REFRESH_TOKENS and \
+                    isinstance(session, _Session) and _undrawn(streamed, drawn):
+                refresh = True
             if session.temperature != temperature and count >= greedy_from:
                 # Sampling only has to get past the repeated spot; the rest of
                 # the picture follows the model's most likely path again.
                 session.temperature = temperature
             if count % LOOP_CHECK_EVERY or count < quiet_until:
                 continue
-            if not (repeating(session.tokens) or repeating_shape(streamed[-SHAPE_WINDOW * 3:])):
+            loop = loop_start(session.tokens)
+            if loop is not None and loop[0] + loop[1] > first and isinstance(session, _Session):
+                # An exact loop: keep one copy of the repeated block, take the
+                # others back, and forbid the token that started the second
+                # copy there, so greedy decoding must take another path.
+                start, period = loop
+                cut = max(start + period, first + 1)
+                before = session.mark()
+                offset = before[0] - before[1]
+                ban = session.tokens[cut] if cut < len(session.tokens) else None
+                session.rewind((offset + cut, cut, None))
+                length = text_at[cut - first - 1] if cut > first else len(prefix)
+                del text_at[cut - first:]
+                while boundaries and (boundaries[-1][1] > length or boundaries[-1][0][1] > cut):
+                    boundaries.pop()
+                while token_ends and token_ends[-1][1] > length:
+                    token_ends.pop()
+                kept = boundaries[-1] if boundaries else None
+                depth = _Depth(kept[2] if kept else ())
+                depth.feed(streamed[kept[1] if kept else 0:length])
+                streamed = streamed[:length]
+                if on_rewind is not None:
+                    on_rewind(length)
+                decoder = DecodeStream(skip_special_tokens=True)
+                if ban is not None:
+                    # Never start another copy of the block right after one,
+                    # here or anywhere later in the drawing.
+                    context = session.tokens[max(first, cut - min(period, LOOP_CONTEXT)):cut]
+                    if context:
+                        session.forbid(context, ban)
+                escapes += 1
+                again = last_loop is not None and count - last_loop < ESCALATE_WITHIN
+                last_loop = count
+                how = "steered away"
+                if again and kept is not None and kept[0][1] > first:
+                    # Steering was not enough: go back to the last finished
+                    # tag and move on from the part being repeated.
+                    session.rewind(kept[0])
+                    length = kept[1]
+                    del text_at[kept[0][1] - first:]
+                    while token_ends and token_ends[-1][1] > length:
+                        token_ends.pop()
+                    streamed = streamed[:length]
+                    if on_rewind is not None:
+                        on_rewind(length)
+                    depth = _Depth(kept[2])
+                    if depth.depth >= 2:
+                        closer = f"</{depth.open[-1]}>\n"
+                        try:
+                            session.feed_text(closer)
+                        except _OutOfContext:
+                            stop = CONTEXT_FULL
+                            break
+                        streamed += closer
+                        if on_text is not None:
+                            on_text(closer)
+                        depth.feed(closer)
+                        text_at.extend([len(streamed)] * (len(session.tokens) - first - len(text_at)))
+                        boundaries.append((session.light_mark(), len(streamed), tuple(depth.open)))
+                        how = f"closed its <{closer[2:-2]}> group"
+                    else:
+                        session.temperature = max(ESCAPE_TEMPERATURE, temperature)
+                        greedy_from = len(session.tokens) + ESCAPE_TOKENS
+                        how = "continued with sampling"
+                elif ban is not None:
+                    banned.setdefault(cut, set()).add(ban)
+                    logits = session.logits.clone()
+                    logits[list(banned[cut])] = float("-inf")
+                    session.logits = logits
+                quiet_until = len(session.tokens) + LOOP_WINDOW
+                print(f"Repeating itself after {count} tokens (a block of {period}); kept one copy, "
+                      f"took back {count - len(session.tokens)} tokens and {how} (escape {escapes}).", flush=True)
+                continue
+            if loop is None and not drifting(streamed[-SHAPE_WINDOW * 3:]):
                 continue
             # Go back to before the repeated stretch, not into it.
             limit_tokens, limit_text = count - LOOP_WINDOW, len(streamed) - SHAPE_WINDOW
             target = next((b for b in reversed(boundaries)
                            if b[0][1] <= limit_tokens and b[1] <= limit_text), None)
-            if target is None or escapes >= LOOP_ESCAPES:
+            if target is None:
                 stop = " (stopped: repeating itself)"
                 break
             escapes += 1
@@ -513,7 +888,7 @@ class ComfyRunner:
                 try:
                     session.feed_text(closer)
                 except _OutOfContext:
-                    stop = " (stopped: context full)"
+                    stop = CONTEXT_FULL
                     break
                 streamed += closer
                 if on_text is not None:
@@ -544,6 +919,66 @@ class ComfyRunner:
         return streamed[:length] + closers, streamed, stop, length
 
 
+def _mended(body):
+    """body as valid SVG text without its closing tag: unchanged when it
+    parses, repaired by extract_svg when it does not, None when it cannot be."""
+    from xml.etree import ElementTree
+    from convert import ConversionError, extract_svg
+    complete = body + ("" if body.endswith("\n") else "\n") + "</svg>"
+    try:
+        ElementTree.fromstring(complete)
+        return body
+    except ElementTree.ParseError:
+        pass
+    try:
+        svg = extract_svg(complete).decode("utf-8")
+    except ConversionError:
+        return None
+    return svg[:svg.rindex("</svg>")] + "\n"
+
+
+class _Progress:
+    """Whether a continued drawing is closer to the image than before."""
+
+    def __init__(self, image):
+        self.image, self.best = image, None
+
+    def better(self, body):
+        import pick
+        from convert import ConversionError, extract_svg
+        try:
+            score = pick.score(self.image, extract_svg(body + ("" if body.endswith("\n") else "\n") + "</svg>"))
+        except ConversionError:
+            return False
+        if self.best is not None and score >= self.best - MIN_GAIN:
+            return False
+        self.best = score
+        return True
+
+
+def _continuation_prefix(body, tail=CONTINUE_TAIL):
+    """What a fresh context is fed to continue `body`: its root tag, its
+    <defs>, so later shapes can still use them, and its last finished
+    top-level shapes, at most CONTINUE_TAIL characters, so the model sees
+    where it was and what it drew last."""
+    head = re.search(r"<svg\b[^>]*>", body)
+    if head is None:
+        return body
+    defs = "".join(re.findall(r"<defs\b.*?</defs\s*>", body, re.DOTALL))
+    drawn_from = body.rfind("</defs>")
+    drawn_from = drawn_from + len("</defs>") if drawn_from >= 0 else head.end()
+    # Points just after a top-level element: the tail starts at the first one
+    # that leaves at most CONTINUE_TAIL characters.
+    depth, start = _Depth(), len(body)
+    for index, char in enumerate(body):
+        depth.feed(char)
+        if index + 1 >= drawn_from and depth.clean and depth.depth == 1 and \
+                len(body) - (index + 1) <= tail:
+            start = index + 1
+            break
+    return f"{body[:head.end()]}\n{defs}\n{body[start:].lstrip()}"
+
+
 class _DefsGuard:
     """Catch a reference to an id the drawing never defined as it is written,
     and let the model choose among the ids its <defs> do define.
@@ -556,11 +991,14 @@ class _DefsGuard:
     filliptm/ComfyUI-FL-UnlimitedSVG (MIT), which scores only each id's first
     token; this scores the whole id."""
 
-    def __init__(self):
+    def __init__(self, drawn=()):
         self.checked = 0
         self.fixes = 0
         # Each wrong id is pointed at the same id every time it recurs.
         self.chosen = {}
+        # Planned shapes drawn before this context (a continuation's earlier part).
+        self.drawn = set(drawn)
+        self.steered = 0
 
     def _wrong(self, streamed):
         """The first new reference to an undefined id: (match, <defs> ids of
@@ -577,6 +1015,10 @@ class _DefsGuard:
             if match.group(2) not in defined:
                 found = match
                 break
+            undrawn = self._stale(streamed, match, end)
+            if undrawn:
+                self.checked = match.end()
+                return match, undrawn, True
         if found is None:
             # A reference still being written ends within the last few characters.
             self.checked = max(start, len(streamed) - 64)
@@ -591,17 +1033,41 @@ class _DefsGuard:
         defs = streamed[max(0, streamed.find("<defs")):end]
         candidates = list(dict.fromkeys(i for tag, i in DEFINED_ELEMENT.findall(defs)
                                         if kinds is None or tag in kinds))
-        return (found, candidates) if candidates else None
+        return (found, candidates, False) if candidates else None
+
+    def _stale(self, streamed, match, defs_end):
+        """The planned shapes not drawn yet, when `match` draws a planned shape
+        again that was drawn in another group; None otherwise. Drawing one
+        shape twice in one group, a fill and then a hatch, is how the model
+        layers it."""
+        if match.group(1) != 'href="#':
+            return None
+        name = match.group(2)
+        planned = list(dict.fromkeys(i for tag, i in DEFINED_ELEMENT.findall(streamed[:defs_end])
+                                     if tag in PLANNED_SHAPES))
+        if name not in planned:
+            return None
+        before = streamed[defs_end:match.start()]
+        used = self.drawn | set(USED_SHAPE.findall(before))
+        if name not in used:
+            return None
+        undrawn = [shape for shape in planned if shape not in used]
+        if not undrawn:
+            return None
+        last = streamed.rfind(f'href="#{name}"', defs_end, match.start())
+        if last >= 0 and _group_at(streamed, last) == _group_at(streamed, match.start()):
+            return None
+        return undrawn
 
     def repair(self, session, streamed, token_ends, boundaries):
         """Rewrite the reference; (text length kept, new text after it, depth
         tracker) or None when nothing changed."""
-        if self.fixes >= DEFS_FIXES:
-            return None
         wrong = self._wrong(streamed)
         if wrong is None or not session.room(DEFS_ROOM):
             return None
-        match, candidates = wrong
+        match, candidates, stale = wrong
+        if not stale and self.fixes >= DEFS_FIXES:
+            return None
         start, closer = match.start(2), match.group(3)
         target = next(((mark, length) for mark, length in reversed(token_ends) if length <= start), None)
         if target is None:
@@ -610,15 +1076,24 @@ class _DefsGuard:
         session.rewind(mark)
         head = streamed[length:start]
         session.feed_text(head)
-        choice = self.chosen.get(match.group(2))
-        if choice not in candidates:
+        if stale:
+            # A planned part not drawn yet, the one the model finds likeliest here.
             choice = _likeliest(session, candidates[:DEFS_CANDIDATES], closer)
-            self.chosen[match.group(2)] = choice
+            self.steered += 1
+        else:
+            choice = self.chosen.get(match.group(2))
+            if choice not in candidates:
+                choice = _likeliest(session, candidates[:DEFS_CANDIDATES], closer)
+                self.chosen[match.group(2)] = choice
+            self.fixes += 1
         session.feed_text(choice + closer)
-        self.fixes += 1
         text = head + choice + closer
         self.checked = length + len(text)
-        print(f"Pointed #{match.group(2)} at #{choice}, which the drawing defines.", flush=True)
+        if stale:
+            print(f"Steered #{match.group(2)}, drawn already in another part, to #{choice}, a planned shape "
+                  f"not drawn yet ({len(candidates) - 1} more left).", flush=True)
+        else:
+            print(f"Pointed #{match.group(2)} at #{choice}, which the drawing defines.", flush=True)
         # Rebuild the tag tracker from the last point before the change.
         while boundaries and boundaries[-1][1] > length:
             boundaries.pop()
@@ -628,6 +1103,37 @@ class _DefsGuard:
         depth = _Depth(kept[2] if kept else ())
         depth.feed((streamed[:length] + text)[kept[1] if kept else 0:])
         return length, text, depth
+
+
+# Elements in <defs> that are parts of the picture, as opposed to paints,
+# clips and filters, and a shape drawn by reference.
+PLANNED_SHAPES = {"path", "g", "rect", "circle", "ellipse", "polygon", "polyline", "line", "symbol"}
+USED_SHAPE = re.compile(r'href="#([^"]+)"')
+_GROUP_TAG = re.compile(r"<(/?)g\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*?(/?)>")
+
+
+def _group_at(text, position):
+    """Where the innermost <g> still open at `position` starts; -1 at the top."""
+    depth = 0
+    for tag in reversed(list(_GROUP_TAG.finditer(text, 0, position))):
+        if tag.group(1):
+            depth += 1
+        elif tag.group(2):
+            continue
+        elif depth:
+            depth -= 1
+        else:
+            return tag.start()
+    return -1
+
+
+def _undrawn(text, drawn=()):
+    """Planned shapes of the drawing's <defs> it has not drawn yet."""
+    end = text.find("</defs>")
+    if end < 0:
+        return []
+    used = set(drawn) | set(USED_SHAPE.findall(text[end:]))
+    return [i for tag, i in DEFINED_ELEMENT.findall(text[:end]) if tag in PLANNED_SHAPES and i not in used]
 
 
 def _likeliest(session, candidates, closer):
@@ -682,6 +1188,9 @@ class _Session:
         self.temperature = 0.0
         self.seed = 0
         self.generator = None
+        # Loops already escaped: after these tokens, never this token again
+        # ({context length: {context: banned tokens}}).
+        self.rules = {}
         # Tokens decoded ahead: [tokens, logits after each, first position,
         # taken, temperature].
         self._ahead = None
@@ -809,12 +1318,36 @@ class _Session:
         self._ahead = [tokens, history, position, 0, temperature]
         return True
 
+    def forbid(self, context, token):
+        """Never write `token` right after the tokens `context` again."""
+        self.rules.setdefault(len(context), {}).setdefault(tuple(context), set()).add(token)
+
+    def _forbidden(self):
+        """Tokens the rules forbid at the current position."""
+        banned = set()
+        for length, contexts in self.rules.items():
+            if len(self.tokens) >= length:
+                banned |= contexts.get(tuple(self.tokens[-length:]), set())
+        return banned
+
     def step(self):
         """Append the next token; None at end of text or of the context.
 
         Greedy unless `temperature` was raised to escape a repetition; the
-        fixed seed keeps such drawings reproducible."""
+        fixed seed keeps such drawings reproducible. A token a loop rule
+        forbids here is never taken: the next best one is."""
         import torch
+        if getattr(self, "rules", None):
+            banned = self._forbidden()
+            if banned:
+                ahead = self._ahead
+                upcoming = ahead[0][ahead[3]] if ahead is not None and ahead[3] < len(ahead[0]) else None
+                if ahead is None or upcoming in banned:
+                    self._settle()
+                    logits = self.logits.clone()
+                    logits[list(banned)] = float("-inf")
+                    self._logits = logits
+                    return self._slow_step()
         ahead = self._ahead
         if ahead is not None and ahead[4] != self.temperature:
             self._settle()
@@ -832,6 +1365,11 @@ class _Session:
             self.state["pos"] = position + taken + 1
             self.tokens.append(token)
             return token
+        return self._slow_step()
+
+    def _slow_step(self):
+        """One token from the current logits, without the fast decoder."""
+        import torch
         if self.temperature > 0:
             probs = torch.softmax(self.logits / self.temperature, dim=-1)
             token = int(torch.multinomial(probs, 1, generator=self._random()))
@@ -1168,7 +1706,7 @@ class _Repair:
             return text + ("" if text.endswith("\n") else "\n") + "</svg>"
 
         body = self.body
-        spans = pick.with_underlays(body, pick.drawn_elements(body))
+        spans = _patch_units(body, pick.with_underlays(body, pick.drawn_elements(body)))
         judge = pick.Removal(self.image, complete(body))
         current = float(judge.base_error.mean())
         helpful = []
@@ -1328,55 +1866,8 @@ class _Repair:
         return count
 
     def _zoom_preview(self, transform, clip=None):
-        """Callbacks that stream a close-up into the preview at its place in the
-        image while it is drawn, and a third that takes it back afterwards.
-
-        The streamed text stays the drawing so far plus the close-up being
-        drawn, cut to `clip` (left, top, right, bottom in the drawing's units):
-        the area being repaired, so the rest of the close-up's canvas does not
-        cover the drawing around it. Once it is done the preview returns to
-        the drawing, and a kept repair is streamed as usual."""
-        if self.on_text is None or self.on_rewind is None:
-            return None, None, lambda: None
-        base = len(self.body)
-        prefix = "" if self.body.endswith("\n") else "\n"
-        if clip is not None:
-            x0, y0, x1, y1 = clip
-            prefix += (f'  <clipPath id="usvg-close-up"><rect x="{x0:.1f}" y="{y0:.1f}" '
-                       f'width="{x1 - x0:.1f}" height="{y1 - y0:.1f}"/></clipPath>'
-                       '<g clip-path="url(#usvg-close-up)">')
-        prefix += f'<g transform="{transform}">' if clip is not None else f'  <g transform="{transform}">'
-        state = {"text": "", "shown": 0}
-
-        def visible():
-            text = state["text"]
-            head = text.find(">")
-            if head < 0:
-                return ""
-            inner = text[head + 1:]
-            end = inner.find("</svg")
-            return prefix + (inner if end < 0 else inner[:end])
-
-        def show(fragment):
-            state["text"] += fragment
-            now = visible()
-            if len(now) > state["shown"]:
-                self.on_text(now[state["shown"]:])
-                state["shown"] = len(now)
-
-        def take_back(length):
-            state["text"] = state["text"][:length]
-            now = len(visible())
-            if now < state["shown"]:
-                self.on_rewind(base + now)
-                state["shown"] = now
-
-        def end():
-            if state["shown"]:
-                self.on_rewind(base)
-                state["shown"] = 0
-
-        return show, take_back, end
+        """Stream a close-up into the preview at its place (see _streamed_at)."""
+        return _streamed_at(self.body, self.on_text, self.on_rewind, transform, clip)
 
     def _finishing(self):
         return self.finish is not None and self.finish.is_set()
@@ -1499,6 +1990,69 @@ class _Repair:
         if self.on_text is not None:
             self.on_text(piece)
         return zooms
+
+
+def _streamed_at(body, on_text, on_rewind, transform, clip=None):
+    """Callbacks that stream a close-up into the preview at its place in the
+    image while it is drawn, and a third that takes it back afterwards.
+
+    The streamed text stays `body` plus the close-up being drawn, cut to
+    `clip` (left, top, right, bottom in the drawing's units): the area being
+    repaired, so the rest of the close-up's canvas does not cover the drawing
+    around it. Once it is done the preview returns to the drawing, and a kept
+    repair is streamed as usual."""
+    if on_text is None or on_rewind is None:
+        return None, None, lambda: None
+    base = len(body)
+    prefix = "" if body.endswith("\n") else "\n"
+    if clip is not None:
+        x0, y0, x1, y1 = clip
+        prefix += (f'  <clipPath id="usvg-close-up"><rect x="{x0:.1f}" y="{y0:.1f}" '
+                   f'width="{x1 - x0:.1f}" height="{y1 - y0:.1f}"/></clipPath>'
+                   '<g clip-path="url(#usvg-close-up)">')
+    prefix += f'<g transform="{transform}">' if clip is not None else f'  <g transform="{transform}">'
+    state = {"text": "", "shown": 0}
+
+    def visible():
+        text = state["text"]
+        head = text.find(">")
+        if head < 0:
+            return ""
+        inner = text[head + 1:]
+        end = inner.find("</svg")
+        return prefix + (inner if end < 0 else inner[:end])
+
+    def show(fragment):
+        state["text"] += fragment
+        now = visible()
+        if len(now) > state["shown"]:
+            on_text(now[state["shown"]:])
+            state["shown"] = len(now)
+
+    def take_back(length):
+        state["text"] = state["text"][:length]
+        now = len(visible())
+        if now < state["shown"]:
+            on_rewind(base + now)
+            state["shown"] = now
+
+    def end():
+        if state["shown"]:
+            on_rewind(base)
+            state["shown"] = 0
+
+    return show, take_back, end
+
+
+def _patch_units(body, spans):
+    """spans without those inside a patch's group: a patch drawn on its own
+    is taken out whole or not at all. A tiled drawing has thousands of
+    strokes, and trying each one alone would take hours."""
+    groups = [(start, end) for start, end in spans if body[start:end].lstrip().startswith('<g id="usvg-patch')]
+    if not groups:
+        return spans
+    return [(start, end) for start, end in spans
+            if not any(a <= start and end <= b and (start, end) != (a, b) for a, b in groups)]
 
 
 def _overlap(a, b):

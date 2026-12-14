@@ -132,7 +132,8 @@ class DefsGuardTests(unittest.TestCase):
     def test_finds_a_reference_to_an_id_defined_nowhere(self):
         guard = comfy._DefsGuard()
         text = self.DEFS + '<path fill="url(#skin)"/><path fill="url(#hair)"/>'
-        match, candidates = guard._wrong(text)
+        match, candidates, stale = guard._wrong(text)
+        self.assertFalse(stale)
         self.assertEqual((match.group(2), candidates), ("hair", ["skin", "glow"]))
         self.assertIsNone(guard._wrong(text))
 
