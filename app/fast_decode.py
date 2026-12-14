@@ -58,6 +58,7 @@ if triton is not None:
         return [triton.Config(dict(zip(names, v[:-1])), num_warps=v[-1]) for v in values]
 
     @triton.autotune(
+        cache_results=True,
         configs=_cfgs(("BLOCK_I", "BLOCK_H"), [(8, 256, 2), (16, 256, 4), (16, 128, 4), (32, 128, 4), (32, 256, 8),
                                                 (8, 512, 4), (4, 256, 2), (4, 512, 4), (2, 512, 2), (8, 128, 2),
                                                 (16, 512, 8), (4, 1024, 4)]),
@@ -92,6 +93,7 @@ if triton is not None:
         tl.store(act_ptr + p * I + rows, (s * u).to(tl.bfloat16), mask=rmask)
 
     @triton.autotune(
+        cache_results=True,
         configs=_cfgs(("BLOCK_O", "BLOCK_K"), [(8, 128, 2), (16, 128, 4), (16, 64, 2), (32, 128, 4), (8, 256, 4),
                                                 (32, 64, 4), (4, 256, 2), (4, 128, 2), (2, 256, 2), (8, 512, 4),
                                                 (16, 256, 8)]),
@@ -231,6 +233,7 @@ if triton is not None:
         tl.store(out_ptr + hd * D + d, (tl.sum(w[:, None] * a, axis=0) / den).to(tl.bfloat16))
 
     @triton.autotune(
+        cache_results=True,
         configs=_cfgs(("BLOCK_R", "BLOCK_C"), [(4, 256, 2), (8, 256, 4), (8, 128, 2), (16, 128, 4), (4, 512, 4),
                                                 (16, 256, 8), (2, 512, 2), (32, 64, 4)]),
         key=["R", "C", "GLU", "F32"],
