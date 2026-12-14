@@ -65,7 +65,7 @@ class GenerationStreamTests(unittest.TestCase):
             return TokenHistory(ids, reads)
 
         def infer_svg_text(model, tokenizer, image, limit):
-            self.assertEqual(limit, 30000)
+            self.assertEqual(limit, 32768)
             result = model.generate(TokenHistory(prompt, reads), logits_processor=processors,
                                     stopping_criteria=stopping)
             return tokenizer.decode(result.ids[len(prompt):-1]), 1, 0

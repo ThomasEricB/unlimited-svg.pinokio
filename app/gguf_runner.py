@@ -178,7 +178,8 @@ class GGUFRunner:
             raise RuntimeError("The GGUF image and token decoding check returned no output.")
 
     def generate(self, image, on_text=None):
-        return self._complete(image, 30000, on_text)
+        # -1: no limit but the model's 32k context; the model ends the drawing.
+        return self._complete(image, -1, on_text)
 
     def close(self):
         if self.process is None:

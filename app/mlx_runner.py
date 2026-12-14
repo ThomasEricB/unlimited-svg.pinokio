@@ -56,6 +56,10 @@ def _sam_global_attention(self, x):
     return self.proj(y)
 
 
+# The model's context: the prompt and image plus the drawing.
+CONTEXT = 32768
+
+
 class MLXRunner:
     def __init__(self, directory):
         global _stock_attention
@@ -87,18 +91,24 @@ class MLXRunner:
         logits = model.language_model(inputs["input_ids"], inputs_embeds=embeds, cache=cache).logits[:, -1]
         return logits, cache
 
-    def generate(self, image, on_text=None, max_tokens=30000):
-        """Greedy SVG text for an RGB image; on_text receives each new piece."""
+    def generate(self, image, on_text=None, max_tokens=None):
+        """Greedy SVG text for an RGB image; on_text receives each new piece.
+
+        Without max_tokens it draws until the model ends the drawing or its
+        CONTEXT is full."""
         import mlx.core as mx
         from tokenizers.decoders import DecodeStream
 
         padded = ImageOps.pad(image.convert("RGB"), (SIZE, SIZE), method=Image.Resampling.BICUBIC,
                               color=(127, 127, 127))
         logits, cache = self._prefill(padded)
+        room = CONTEXT - cache[0].offset
+        if max_tokens is not None:
+            room = min(room, max_tokens)
         tokenizer = self.processor.tokenizer.backend_tokenizer
         decoder = DecodeStream(skip_special_tokens=True)
         parts = []
-        for _ in range(max_tokens):
+        for _ in range(max(0, room)):
             token = mx.argmax(logits, axis=-1)
             mx.eval(token)
             if token.item() == EOS:

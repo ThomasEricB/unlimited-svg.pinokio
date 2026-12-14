@@ -36,7 +36,7 @@ class GGUFRunnerTests(unittest.TestCase):
         self.make_runner("""
 import sys
 args = sys.argv
-assert args[args.index('-c')+1] == '32768' and args[args.index('-n')+1] == '30000'
+assert args[args.index('-c')+1] == '32768' and args[args.index('-n')+1] == '-1'
 compact = '-ub' in args
 if compact:
     assert args[args.index('-b')+1] == '256' and args[args.index('-ub')+1] == '64'
@@ -62,7 +62,7 @@ assert Path(args[args.index('-m')+1]) == Path({str(self.directory)!r}) / {REVISI
 if args[args.index('-n')+1] == '2':
     print('<svg')
 else:
-    assert args[args.index('-n')+1] == '30000'
+    assert args[args.index('-n')+1] == '-1'
     print('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>')
 """)
         GGUFRunner(self.directory, model_name=GGUF_Q4, t4_cli=True).probe()
@@ -194,7 +194,7 @@ class ResidentRunnerTests(unittest.TestCase):
         first, second = self.requests
         self.assertEqual(first["prompt"]["prompt_string"], "<dynamic-marker> SVG:")
         self.assertEqual((first["temperature"], first["n_predict"], first["stream"], first["cache_prompt"]),
-                         (0, 30000, True, False))
+                         (0, -1, True, False))
         self.assertNotEqual(first["prompt"]["multimodal_data"], second["prompt"]["multimodal_data"])
         with Image.open(io.BytesIO(base64.b64decode(first["prompt"]["multimodal_data"][0]))) as image:
             self.assertEqual(image.size, (2048, 2048))

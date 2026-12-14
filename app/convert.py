@@ -364,7 +364,7 @@ class Converter:
         try:
             if on_text is not None:
                 self.model.generate = partial(_generate_with_preview, original_generate, self.processor, on_text)
-            raw, tokens, seconds = infer_svg_text(self.model, self.processor, image, 30000)
+            raw, tokens, seconds = infer_svg_text(self.model, self.processor, image, 32768)  # the context: no limit of its own
             mode = "live preview" if on_text is not None else "final SVG only"
             print(f"{self.kind.upper()} ({mode}) generated {tokens:,} tokens in {seconds:.1f}s "
                   f"including image encoding.", flush=True)
