@@ -406,3 +406,12 @@ h1 {
     animation: none !important;
   }
 }
+.tries.clean {
+  cursor: pointer;
+}
+.tries.clean input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--blue);
+}

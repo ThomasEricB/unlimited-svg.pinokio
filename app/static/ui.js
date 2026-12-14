@@ -11,6 +11,7 @@ const download = byId("download");
 const finish = byId("finish");
 const statusLine = byId("status");
 const tries = byId("tries");
+const cleanPaper = byId("clean");
 let sourceFile = null;
 let sourceUrl = "";
 let resultUrl = "";
@@ -27,7 +28,7 @@ function status(message, error = false) {
 function controls() {
   convert.disabled = !sourceFile || converting || pendingImage;
   download.disabled = !resultUrl || converting || pendingImage;
-  pick.disabled = replace.disabled = tries.disabled = converting;
+  pick.disabled = replace.disabled = tries.disabled = cleanPaper.disabled = converting;
 }
 
 function clearResult() {
@@ -220,7 +221,10 @@ convert.onclick = async () => {
   status("Converting locally. Detailed images can take a few minutes.");
   const start = performance.now();
   try {
-    const query = tries.value > 1 ? `?candidates=${tries.value}` : "";
+    const options = new URLSearchParams();
+    if (tries.value > 1) options.set("candidates", tries.value);
+    if (cleanPaper.checked) options.set("clean", "1");
+    const query = options.size ? "?" + options : "";
     const response = await fetch("/api/convert" + query, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream", Accept: "application/x-ndjson" },

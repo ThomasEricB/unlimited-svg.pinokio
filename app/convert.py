@@ -304,7 +304,8 @@ class Converter:
             return MAX_CANDIDATES
         return 1
 
-    def generate(self, image, on_text=None, on_rewind=None, on_status=None, finish=None, candidates=1):
+    def generate(self, image, on_text=None, on_rewind=None, on_status=None, finish=None, candidates=1,
+                 clean=False):
         """Return the SVG bytes. on_rewind(length) takes back streamed text after length
         characters; on_status gets repair progress, and setting `finish` ends the repair early.
         With `candidates` above 1 (ComfyUI only), the closest of that many drawings is kept.
@@ -313,6 +314,7 @@ class Converter:
         viewers without clip-path support (Qt's, in KDE) show the same
         drawing as browsers."""
         import flatten
+        import page
         shown = on_status
 
         def on_status(message):
@@ -321,6 +323,15 @@ class Converter:
             if shown is not None:
                 shown(message)
 
+        if clean and isinstance(image, Image.Image):
+            cleaned = page.clean(image)
+            if cleaned is not None:
+                # A drawing on paper: the model draws the ink, not the paper's
+                # tint, grain and shadows, and the repair compares with the ink.
+                on_status("Cleaned the paper's shadows and grain from the page.")
+                image = cleaned
+            else:
+                on_status("Not a drawing on paper; converting the image as it is.")
         return flatten.flatten(self._drawing(image, on_text, on_rewind, on_status, finish, candidates))
 
     def _drawing(self, image, on_text, on_rewind, on_status, finish, candidates=1):

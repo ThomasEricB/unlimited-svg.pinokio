@@ -85,6 +85,18 @@ class StreamTests(unittest.TestCase):
                     self.assertEqual(response.status, 400)
                     self.assertIn("candidates", json.loads(response.read())["error"])
 
+    def test_paper_cleaning_is_off_unless_asked_for(self):
+        seen = []
+
+        def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1, clean=False):
+            seen.append(clean)
+            return b"<svg/>"
+
+        with patch.object(self.server.converter, "generate", side_effect=generate):
+            for query in ("", "?clean=1", "?clean=0"):
+                self.assertEqual(json.loads(self.post(query).read()), {"svg": "<svg/>"})
+        self.assertEqual(seen, [False, True, False])
+
     def test_generation_error_is_a_terminal_record(self):
         def generate(image, on_text, on_rewind=None, on_status=None, finish_event=None, candidates=1):
             on_text("<svg>")
