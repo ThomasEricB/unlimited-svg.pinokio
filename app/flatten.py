@@ -7,11 +7,17 @@ outline and the clip-path removed; a clipped stroke becomes a filled
 outline of the same colour, since a stroke cannot be cut partway. Browsers
 draw the result the same as before.
 
+A gradient or pattern painting a cut shape is copied into the new paths'
+coordinates: the new paths live in the clipped element's user space, and a
+gradient left in the shape's old space lands in the wrong place (a letter
+fading pink to yellow came out in flat bands).
+
 Anything this cannot convert faithfully, such as text, images, a <use> of
 a group, or a clip in objectBoundingBox units, keeps its clip-path. Needs
 skia-pathops; without it the SVG is returned unchanged.
 """
 import math
+from copy import deepcopy
 import re
 from xml.etree import ElementTree
 
@@ -20,6 +26,14 @@ XLINK = "{http://www.w3.org/1999/xlink}href"
 _LEAVES = {"path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use"}
 _CONTAINERS = {"g", "a", "svg", "switch"}
 _UNSUPPORTED = {"text", "image", "foreignObject", "svg"}
+# A shape loses what opaque shapes above it in the same clipped element
+# cover, all but a band this wide (a share of the drawing's width) under
+# their edges. Cut along one clip edge, a shape and the shape beneath it
+# would each soften that edge, and the one beneath would show through as a
+# thin line, as a black backdrop did through coloured letters; clipped, the
+# element is cut once, as a whole. The band keeps shapes that meet inside
+# the clip from opening a seam between them.
+UNDERLAP = 1.0 / 1024
 _NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
@@ -305,7 +319,19 @@ def _leaves(node, matrix, inherited):
         raise _Unsupported(tag)
 
 
-def _plan(element, clip, ids, ancestors):
+def _inset(clip, distance):
+    """The clip shrunk by `distance`; the clip itself if that leaves nothing."""
+    import pathops
+    if distance <= 0:
+        return clip
+    outline = pathops.Path()
+    outline.addPath(clip)
+    outline.stroke(2 * distance, pathops.LineCap.BUTT_CAP, pathops.LineJoin.MITER_JOIN, 4.0)
+    inner = pathops.op(clip, outline, pathops.PathOp.DIFFERENCE)
+    return inner if len(list(inner)) else clip
+
+
+def _plan(element, clip, ids, ancestors, underlap=0.0):
     """For each leaf under `element`, its parts inside `clip`: a list of
     (leaf, transform for the new paths, [(kind, geometry, paint)]), all in
     element's user space. Raises _Unsupported before anything changes if
@@ -315,6 +341,7 @@ def _plan(element, clip, ids, ancestors):
     for ancestor in ancestors:
         inherited = {key: _style(ancestor, key, inherited.get(key)) for key in _PAINT}
     plans = []
+    cut = clip
     for leaf, matrix, paint in _leaves(element, IDENTITY, inherited):
         if paint.get("stroke-dasharray") not in (None, "none", ""):
             raise _Unsupported("dashed stroke")
@@ -323,9 +350,13 @@ def _plan(element, clip, ids, ancestors):
         geometry = _path_from_d(d)
         if paint.get("fill-rule") == "evenodd":
             geometry.fillType = pathops.FillType.EVEN_ODD
+        for key in ("fill", "stroke"):
+            _check_server(paint.get(key), ids)
+        space = (to_element, geometry.bounds)
         parts = []
         if (paint.get("fill") or "#000000").strip() != "none" and _local(leaf.tag) not in ("line", "polyline"):
-            parts.append(("fill", pathops.op(geometry.transform(*to_element), clip, pathops.PathOp.INTERSECTION)))
+            whole = geometry.transform(*to_element)
+            parts.append(("fill", pathops.op(whole, cut, pathops.PathOp.INTERSECTION), whole))
         width = _float(paint.get("stroke-width"), 1.0)
         if (paint.get("stroke") or "none").strip() != "none" and width > 0:
             outline = pathops.Path()
@@ -335,7 +366,8 @@ def _plan(element, clip, ids, ancestors):
             outline.stroke(width, caps.get(paint.get("stroke-linecap"), pathops.LineCap.BUTT_CAP),
                            joins.get(paint.get("stroke-linejoin"), pathops.LineJoin.MITER_JOIN),
                            _float(paint.get("stroke-miterlimit"), 4.0))
-            parts.append(("stroke", pathops.op(outline.transform(*to_element), clip, pathops.PathOp.INTERSECTION)))
+            whole = outline.transform(*to_element)
+            parts.append(("stroke", pathops.op(whole, cut, pathops.PathOp.INTERSECTION), whole))
         if leaf is element:
             # A clipped leaf: its parent maps element space by its own transform.
             placement = _transform(leaf.get("transform"))
@@ -343,17 +375,56 @@ def _plan(element, clip, ids, ancestors):
             # From the leaf's parent to element space is matrix without the
             # leaf's own transform; new paths there undo that.
             placement = _invert(_multiply(matrix, _invert(_transform(leaf.get("transform")))))
-        plans.append((leaf, placement, [(kind, geometry_part, paint) for kind, geometry_part in parts]))
-    return plans
+        plans.append((leaf, placement, [(kind, geometry_part, paint, space, whole)
+                                        for kind, geometry_part, whole in parts]))
+    return _uncovered(plans, ids, underlap)
+
+
+def _opaque(leaf, paint, kind, ids):
+    """True when the part paints solid colour wherever it reaches."""
+    if _float(leaf.get("opacity"), 1.0) < 1 or _float(paint.get(f"{kind}-opacity"), 1.0) < 1:
+        return False
+    value = (paint.get(kind) or "#000000").strip()
+    if value in ("none", "transparent"):
+        return False
+    server = _server(value, ids)
+    if _URL.match(value):
+        if server is None or _local(server.tag) not in _GRADIENT_POINTS:
+            return False  # a pattern, such as hatching, lets what is beneath show
+        stops = [stop for node in (server, ids.get((server.get("href") or server.get(XLINK) or "").lstrip("#")))
+                 if node is not None for stop in node if _local(stop.tag) == "stop"]
+        return all(_float(_style(stop, "stop-opacity", "1"), 1.0) >= 1 for stop in stops)
+    return not value.startswith(("rgba", "hsla"))
+
+
+def _uncovered(plans, ids, underlap):
+    """The plans with each part cut away where opaque parts painted after it
+    cover it, but for a band of `underlap` under their own edges."""
+    import pathops
+    covered = None
+    result = []
+    for leaf, placement, parts in reversed(plans):
+        kept = []
+        for kind, geometry, paint, space, whole in reversed(parts):
+            if covered is not None:
+                geometry = pathops.op(geometry, covered, pathops.PathOp.DIFFERENCE)
+            kept.append((kind, geometry, paint, space))
+            if _opaque(leaf, paint, kind, ids):
+                # Shrunk from the shape's own edges only, not the clip's: at
+                # the clip edge nothing may be left beneath it.
+                cover = _inset(whole, underlap)
+                covered = cover if covered is None else pathops.op(covered, cover, pathops.PathOp.UNION)
+        result.append((leaf, placement, list(reversed(kept))))
+    return list(reversed(result))
 
 
 _SHAPE_ATTRIBUTES = {"d", "x", "y", "width", "height", "r", "rx", "ry", "cx", "cy", "points", "x1", "y1", "x2",
                      "y2", "href", "clip-path", "transform", "id"}
 
 
-def _parts(leaf, placement, parts):
+def _parts(leaf, placement, parts, servers):
     elements = []
-    for kind, geometry, paint in parts:
+    for kind, geometry, paint, space in parts:
         d = _d_from_path(geometry)
         if not d:
             continue
@@ -366,9 +437,11 @@ def _parts(leaf, placement, parts):
             for key in ("stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
                         "stroke-opacity", "fill-opacity", "fill-rule"):
                 new.attrib.pop(key, None)
-            new.set("fill", paint.get("stroke") or "#000000")
+            new.set("fill", servers.moved(paint.get("stroke") or "#000000", space))
             if paint.get("stroke-opacity") is not None:
                 new.set("fill-opacity", paint["stroke-opacity"])
+        elif _URL.match((paint.get("fill") or "").strip()):
+            new.set("fill", servers.moved(paint["fill"], space))
         new.set("stroke", "none")
         new.set("d", d)
         if placement != IDENTITY:
@@ -392,6 +465,9 @@ def flatten(svg_bytes):
     ids = {node.get("id"): node for node in root.iter() if node.get("id")}
     clip_ids = {i for i, node in ids.items() if _local(node.tag) == "clipPath"}
     clipped = [node for node in root.iter() if node.get("clip-path")]
+    servers = _Servers(root, ids)
+    view = [_float(v) for v in re.split(r"[\s,]+", (root.get("viewBox") or "").strip()) if v]
+    width = view[2] if len(view) == 4 and view[2] > 0 else _float(root.get("width"), 1024.0)
     changed = False
     # Innermost first, so an outer clip cuts what an inner one already cut.
     for element in reversed(clipped):
@@ -404,14 +480,19 @@ def flatten(svg_bytes):
             continue
         try:
             clip = _clip_path(ids[reference.group(1)], ids)
-            plans = _plan(element, clip, ids, list(reversed(_ancestors(element, parent))))
+            chain = list(reversed(_ancestors(element, parent)))
+            scale = IDENTITY
+            for node in chain[1:] + [element]:
+                scale = _multiply(scale, _transform(node.get("transform")))
+            plans = _plan(element, clip, ids, chain,
+                          UNDERLAP * width / math.sqrt(abs(scale[0] * scale[3] - scale[1] * scale[2]) or 1.0))
         except Exception:
             continue  # left clipped: correct in browsers, as before
         for leaf, placement, parts in plans:
             holder = parent[leaf]
             index = list(holder).index(leaf)
             holder.remove(leaf)
-            for offset, new in enumerate(_parts(leaf, placement, parts)):
+            for offset, new in enumerate(_parts(leaf, placement, parts, servers)):
                 holder.insert(index + offset, new)
         if element in parent and element.get("clip-path"):
             element.attrib.pop("clip-path")
@@ -419,6 +500,108 @@ def flatten(svg_bytes):
     if not changed:
         return svg_bytes
     return ElementTree.tostring(root, encoding="unicode").encode("utf-8")
+
+
+# ---- gradients and patterns
+
+_URL = re.compile(r"url\(\s*#([^)\s]+)\s*\)")
+_GRADIENT_POINTS = {"linearGradient": {"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 0.0},
+                    "radialGradient": {"cx": 0.5, "cy": 0.5, "r": 0.5, "fx": None, "fy": None}}
+
+
+def _server(value, ids):
+    match = _URL.match((value or "").strip())
+    return ids.get(match.group(1)) if match else None
+
+
+def _inherited(node, ids, name, default=None):
+    """An attribute of a gradient or pattern, through its href chain."""
+    for _ in range(8):
+        if node is None:
+            break
+        if node.get(name) is not None:
+            return node.get(name)
+        node = ids.get((node.get("href") or node.get(XLINK) or "").lstrip("#"))
+    return default
+
+
+def _check_server(value, ids):
+    """Raise _Unsupported for a paint server whose copy could not be moved."""
+    server = _server(value, ids)
+    if server is None:
+        if _URL.match((value or "").strip()):
+            raise _Unsupported("missing paint server")
+        return
+    tag = _local(server.tag)
+    if tag == "pattern":
+        if _inherited(server, ids, "patternUnits", "objectBoundingBox") != "userSpaceOnUse" or \
+                _inherited(server, ids, "patternContentUnits", "userSpaceOnUse") != "userSpaceOnUse" or \
+                _inherited(server, ids, "viewBox") is not None:
+            raise _Unsupported("pattern in objectBoundingBox units")
+    elif tag not in _GRADIENT_POINTS:
+        raise _Unsupported(tag)
+
+
+def _fraction(value, default):
+    if value is None:
+        return default
+    text = str(value).strip()
+    return _float(text[:-1]) / 100 if text.endswith("%") else _float(text, default)
+
+
+class _Servers:
+    """Copies of gradients and patterns moved into new paths' coordinates."""
+
+    def __init__(self, root, ids):
+        self.root, self.ids, self.defs, self.count = root, ids, None, 0
+
+    def moved(self, value, space):
+        """`value` for a path whose coordinates are `space`'s element space:
+        a url to a moved copy of its paint server, or value unchanged."""
+        server = _server(value, self.ids)
+        if server is None:
+            return value
+        to_element, bounds = space
+        tag = _local(server.tag)
+        key = "patternTransform" if tag == "pattern" else "gradientTransform"
+        old = _transform(_inherited(server, self.ids, key))
+        copy = ElementTree.Element(server.tag, dict(server.attrib))
+        copy.extend(deepcopy(child) for child in server)
+        boxed = False
+        if tag in _GRADIENT_POINTS and \
+                _inherited(server, self.ids, "gradientUnits", "objectBoundingBox") == "objectBoundingBox":
+            # The unit square on the shape's box, written out in user units.
+            x0, y0, x1, y1 = bounds
+            box = (max(x1 - x0, 1e-9), 0.0, 0.0, max(y1 - y0, 1e-9), x0, y0)
+            points = {name: _fraction(_inherited(server, self.ids, name), default)
+                      for name, default in _GRADIENT_POINTS[tag].items()}
+            if tag == "radialGradient":
+                points["fx"] = points["cx"] if points["fx"] is None else points["fx"]
+                points["fy"] = points["cy"] if points["fy"] is None else points["fy"]
+            for name, number in points.items():
+                copy.set(name, f"{number:.6g}")
+            copy.set("gradientUnits", "userSpaceOnUse")
+            old = _multiply(box, old)
+            boxed = True
+        elif tag in _GRADIENT_POINTS:
+            copy.set("gradientUnits", "userSpaceOnUse")
+            for name in _GRADIENT_POINTS[tag]:
+                found = _inherited(server, self.ids, name)
+                if found is not None:
+                    copy.set(name, found)
+        if to_element == IDENTITY and not boxed:
+            return value  # the new path's coordinates are the shape's own
+        matrix = _multiply(to_element, old)
+        name = f"{server.get('id')}-moved{self.count}"
+        self.count += 1
+        copy.set("id", name)
+        copy.set(key, "matrix(%s)" % " ".join(f"{v:.6g}" for v in matrix))
+        if self.defs is None:
+            self.defs = ElementTree.Element(f"{{{SVG_NS}}}defs")
+            self.root.insert(0, self.defs)
+        self.defs.append(copy)
+        self.ids[name] = copy
+        return f"url(#{name})"
 
 
 def _ancestors(node, parent):

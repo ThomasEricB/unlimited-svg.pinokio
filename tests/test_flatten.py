@@ -62,6 +62,39 @@ class FlattenTests(unittest.TestCase):
             '<g clip-path="url(#a)"><g clip-path="url(#b)"><circle cx="100" cy="100" r="90" fill="#555"/></g>'
             '<rect x="10" y="10" width="40" height="40" fill="#e00"/></g></svg>')
 
+    def test_a_gradient_in_user_units_stays_in_place(self):
+        # The letter fades top to bottom inside a scaled group; cut, its
+        # paths are written in the clipped group's units.
+        self.assertSameDrawing(
+            f'{HEAD}<defs><clipPath id="c"><rect x="0" y="0" width="200" height="120"/></clipPath>'
+            '<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="100">'
+            '<stop offset="0" stop-color="#f08"/><stop offset="1" stop-color="#fd0"/></linearGradient></defs>'
+            '<g clip-path="url(#c)"><g transform="translate(20 10) scale(1.6)">'
+            '<rect width="100" height="100" fill="url(#g)"/></g></g></svg>')
+
+    def test_a_gradient_on_the_shape_box_stays_in_place(self):
+        self.assertSameDrawing(
+            f'{HEAD}<defs><clipPath id="c"><circle cx="100" cy="100" r="70"/></clipPath>'
+            '<linearGradient id="g" x2="0%" y2="100%"><stop offset="0" stop-color="#f08"/>'
+            '<stop offset="1" stop-color="#fd0"/></linearGradient>'
+            '<radialGradient id="r"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#05a"/>'
+            '</radialGradient></defs>'
+            '<g clip-path="url(#c)" stroke="url(#g)" stroke-width="8">'
+            '<rect x="20" y="40" width="160" height="80" fill="url(#g)"/>'
+            '<circle cx="120" cy="130" r="40" fill="url(#r)" transform="translate(-10 0)"/></g></svg>')
+
+    def test_no_seam_where_shapes_share_the_clip_edge(self):
+        # Coloured letters on a black backdrop, both cut along the same
+        # edge: no dark line may show along it.
+        svg = (f'{HEAD}<defs><clipPath id="c"><rect x="0" y="0" width="100.4" height="200"/></clipPath></defs>'
+               '<rect width="200" height="200" fill="#f80"/>'
+               '<g clip-path="url(#c)"><rect width="200" height="200" fill="#000"/>'
+               '<rect x="10" y="10" width="180" height="180" fill="#f80"/></g></svg>')
+        flat = flatten.flatten(svg.encode())
+        self.assertNotIn(b"clip-path", flat)
+        column = pixels(flat)[20:180, 100]
+        self.assertGreater(column.mean(axis=1).min(), pixels(svg)[20:180, 100].mean(axis=1).min() - 3)
+
     def test_what_cannot_be_cut_keeps_its_clip(self):
         svg = (f'{HEAD}<defs><clipPath id="c"><rect width="100" height="100"/></clipPath></defs>'
                '<g clip-path="url(#c)"><text x="10" y="50">Hi</text></g></svg>')
