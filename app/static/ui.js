@@ -14,6 +14,7 @@ const tries = byId("tries");
 const cleanPaper = byId("clean");
 let sourceFile = null;
 let sourceUrl = "";
+let sourceAspect = 1;
 let resultUrl = "";
 let partialUrl = "";
 let converting = false;
@@ -44,13 +45,42 @@ function clearResult() {
   byId("result-detail").textContent = "Editable SVG";
 }
 
-function showVector(image) {
+// The width-to-height ratio of an SVG's viewBox: the drawing is square
+// while it streams and takes the image's shape when it is done.
+function viewAspect(svg) {
+  const box = /<svg\b[^>]*?\bviewBox\s*=\s*["']([^"']+)["']/.exec(svg);
+  const [, , width, height] = box ? box[1].trim().split(/[\s,]+/).map(Number) : [];
+  return width > 0 && height > 0 ? width / height : 1;
+}
+
+function fitted(aspect, width, height) {
+  return aspect > width / height ? [width, width / aspect] : [height * aspect, height];
+}
+
+// Masks the preview with the original, so an image's transparent parts
+// stay transparent while the drawing streams too (the model draws them white).
+function maskPreview() {
+  if (!sourceUrl || !preview.clientWidth) return;
+  const [width, height] = fitted(+preview.dataset.aspect || 1, preview.clientWidth, preview.clientHeight);
+  const [maskWidth, maskHeight] = fitted(sourceAspect, width, height);
+  for (const prefix of ["", "-webkit-"]) {
+    preview.style.setProperty(prefix + "mask-image", `url("${sourceUrl}")`);
+    preview.style.setProperty(prefix + "mask-size", `${maskWidth}px ${maskHeight}px`);
+    preview.style.setProperty(prefix + "mask-position", "center");
+    preview.style.setProperty(prefix + "mask-repeat", "no-repeat");
+  }
+}
+window.addEventListener("resize", maskPreview);
+
+function showVector(image, aspect) {
   image.id = preview.id;
   image.className = preview.className;
   image.alt = preview.alt;
+  image.dataset.aspect = aspect;
   preview.replaceWith(image);
   preview = image;
   byId("placeholder").hidden = true;
+  maskPreview();
 }
 
 function size(bytes) {
@@ -87,6 +117,7 @@ async function choose(file) {
     clearResult();
     URL.revokeObjectURL(sourceUrl);
     sourceUrl = url;
+    sourceAspect = check.naturalWidth / check.naturalHeight;
     url = "";
     sourceFile = file;
     original.src = sourceUrl;
@@ -150,7 +181,7 @@ async function readDrawing(response) {
         const previous = partialUrl;
         partialUrl = url;
         url = "";
-        showVector(image);
+        showVector(image, viewAspect(frame));
         if (!previous) byId("result-detail").textContent = "Drawing live…";
         URL.revokeObjectURL(previous);
       } catch {
@@ -241,7 +272,7 @@ convert.onclick = async () => {
     const image = new Image();
     image.src = resultUrl;
     await image.decode();
-    showVector(image);
+    showVector(image, viewAspect(await svg.text()));
     URL.revokeObjectURL(partialUrl);
     partialUrl = "";
     byId("result-meta").textContent = size(svg.size);

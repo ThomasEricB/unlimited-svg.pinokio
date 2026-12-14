@@ -21,6 +21,31 @@ class InputOutputTests(unittest.TestCase):
         image = convert.read_image(data.getvalue())
         self.assertEqual([pixel[0] for pixel in image.get_flattened_data()], [0, 1, 64, 255, 255])
 
+    def test_transparent_parts_stay_transparent(self):
+        # A 200 x 100 image: an opaque disc on a transparent background.
+        # The model sees white around it; the drawing is cut to the disc.
+        import numpy as np
+        import cutout
+        import flatten
+        import pick
+        source = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+        from PIL import ImageDraw
+        ImageDraw.Draw(source).ellipse((60, 10, 140, 90), fill=(200, 30, 30, 255))
+        data = io.BytesIO()
+        source.save(data, "PNG")
+        image = convert.read_image(data.getvalue())
+        self.assertEqual(image.getpixel((5, 5)), (255, 255, 255))
+        drawn = pick.crop_to_aspect(f'<svg {NS} viewBox="0 0 1024 1024"><rect width="1024" height="1024" '
+                                    'fill="#fff"/></svg>'.encode(), *image.size)
+        svg = flatten.flatten(cutout.cut(drawn, image.info["alpha"]))
+        alpha = np.asarray(pick.render(svg, 200, background=None))[:100, :, 3]
+        wanted = np.asarray(source)[..., 3]
+        self.assertLess(((alpha > 127) != (wanted > 127)).mean(), 0.01)
+        # An opaque image is left as it is.
+        opaque = io.BytesIO()
+        Image.new("RGB", (4, 4)).save(opaque, "PNG")
+        self.assertNotIn("alpha", convert.read_image(opaque.getvalue()).info)
+
     def test_repeated_ids_are_renamed_after_the_first(self):
         svg = (f'<svg {NS} viewBox="0 0 10 10"><defs><radialGradient id="plate"/></defs>'
                '<g id="plate" data-id="x"><rect id="plate-2" fill="url(#plate)"/></g></svg>')

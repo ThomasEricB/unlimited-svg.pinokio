@@ -88,6 +88,10 @@ def read_image(data):
             rgba = _eight_bit_gray(ImageOps.exif_transpose(source)).convert("RGBA")
             rgb = Image.new("RGB", rgba.size, "white")
             rgb.paste(rgba, mask=rgba.getchannel("A"))
+            transparent = rgba.getchannel("A")
+            if transparent.getextrema()[0] < 255:
+                # The model sees white there; the drawing is cut to the alpha at the end.
+                rgb.info["alpha"] = transparent
             return rgb
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError("Choose a readable PNG, JPEG, or WebP image up to 24 megapixels.") from exc
@@ -316,6 +320,7 @@ class Converter:
         import flatten
         import page
         shown = on_status
+        transparent = image.info.get("alpha") if isinstance(image, Image.Image) else None
 
         def on_status(message):
             # Every step the app reports is also in the terminal.
@@ -332,7 +337,12 @@ class Converter:
                 image = cleaned
             else:
                 on_status("Not a drawing on paper; converting the image as it is.")
-        return flatten.flatten(self._drawing(image, on_text, on_rewind, on_status, finish, candidates))
+        svg = self._drawing(image, on_text, on_rewind, on_status, finish, candidates)
+        if transparent is not None:
+            import cutout
+            on_status("Cutting the drawing to your image's transparent parts.")
+            svg = cutout.cut(svg, transparent)
+        return flatten.flatten(svg)
 
     def _drawing(self, image, on_text, on_rewind, on_status, finish, candidates=1):
         if self.kind == "comfy":
