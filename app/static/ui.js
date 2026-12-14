@@ -291,6 +291,8 @@ fetch("/api/status")
         : `NVIDIA CUDA · ${info.backend.toUpperCase()}`;
     // Several drawings, keeping the closest: only where the backend can.
     for (let count = 1; count <= (info.max_candidates || 1); count++) tries.add(new Option(count, count));
+    // One drawing can take an unlucky path; the closest of three rarely does.
+    tries.value = String(Math.min(3, info.max_candidates || 1));
     byId("tries-field").hidden = !(info.max_candidates > 1);
   })
   .catch(() => status("Could not reach the local app. Check the Pinokio terminal.", true));
