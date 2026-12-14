@@ -104,7 +104,6 @@ _ID_ATTRIBUTE = re.compile(r"""(?<![\w:-])id\s*=\s*["']([^"']+)["']""")
 _REFERENCE = re.compile(r"""(?:url\(\s*["']?#|\bhref\s*=\s*["']#)([^)"'\s]+)""")
 _BARE_AMP = re.compile(r"&(?!(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][\w.-]*);)")
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_MAX_TAG_DROPS = 64
 
 
 def _dedup_attributes(text):
@@ -164,7 +163,9 @@ def _repair_xml(svg):
     characters), then remove each tag the parser still rejects on its own,
     keeping everything after it; None if the drawing cannot be parsed."""
     repaired = _balance_tags(_dedup_attributes(_BARE_AMP.sub("&amp;", _CONTROL_CHARS.sub("", svg))))
-    for _ in range(_MAX_TAG_DROPS):
+    # As many tags as it takes: a long drawing can have hundreds of slips.
+    # Each drop shortens the text, so this always ends.
+    while True:
         try:
             ElementTree.fromstring(repaired)
             return repaired
@@ -174,8 +175,10 @@ def _repair_xml(svg):
             end = repaired.find(">", start) if start > 0 else -1
             if end == -1:
                 return None
-            repaired = _balance_tags(repaired[:start] + repaired[end + 1:])
-    return None
+            shorter = _balance_tags(repaired[:start] + repaired[end + 1:])
+            if len(shorter) >= len(repaired):
+                return None
+            repaired = shorter
 
 
 _NOT_DRAWN = {"defs", "clipPath", "mask", "pattern", "marker", "symbol", "linearGradient", "radialGradient",
