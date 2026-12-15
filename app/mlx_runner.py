@@ -58,6 +58,11 @@ def _sam_global_attention(self, x):
 
 # The model's context: the prompt and image plus the drawing.
 CONTEXT = 32768
+# Decoding steps between clears of MLX's buffer cache. The KV cache grows in
+# 256-token steps and MLX keeps each outgrown buffer for reuse, so without
+# clearing, the cache grows with the square of the drawing's length: over
+# 100 GB for a drawing that fills the context.
+CLEAR_EVERY = 256
 
 
 class MLXRunner:
@@ -108,7 +113,7 @@ class MLXRunner:
         tokenizer = self.processor.tokenizer.backend_tokenizer
         decoder = DecodeStream(skip_special_tokens=True)
         parts = []
-        for _ in range(max(0, room)):
+        for step in range(1, max(0, room) + 1):
             token = mx.argmax(logits, axis=-1)
             mx.eval(token)
             if token.item() == EOS:
@@ -118,5 +123,7 @@ class MLXRunner:
                 parts.append(piece)
                 if on_text is not None:
                     on_text(piece)
+            if step % CLEAR_EVERY == 0:
+                mx.clear_cache()
             logits = self.model.language_model(token[None], cache=cache).logits[:, -1]
         return "".join(parts)
